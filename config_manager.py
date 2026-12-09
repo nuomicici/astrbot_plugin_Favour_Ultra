@@ -200,12 +200,13 @@ class PluginConfigManager:
     def __init__(self, plugin_dir: Path, context_data_dir: Optional[Path] = None):
         """
         Args:
-            plugin_dir: 插件自身目录 (如 .../astrbot_plugin_Favour_Ultra-main)
-            context_data_dir: AstrBot 框架的 data 目录（用于检测旧配置）
+            plugin_dir: 插件自身目录 (如 .../data/plugins/astrbot_plugin_Favour_Ultra)
+            context_data_dir: AstrBot 框架的 data 目录（优先用于统一定位 plugin_data 与检测旧配置）
         """
         self.plugin_dir = Path(plugin_dir)
-        # 配置文件保存在插件目录的上上级的 plugin_data 中
-        self.plugin_data_dir = self.plugin_dir.parent.parent / "plugin_data" / PLUGIN_NAME_FOR_CONFIG
+        # 优先使用 AstrBot 官方 data 目录下的 plugin_data，缺失时回退至插件目录的上上级
+        base_data_dir = Path(context_data_dir) if context_data_dir else self.plugin_dir.parent.parent
+        self.plugin_data_dir = base_data_dir / "plugin_data" / PLUGIN_NAME_FOR_CONFIG
         self.config_path = self.plugin_data_dir / CONFIG_FILENAME
 
         # 框架旧配置路径（用于迁移）

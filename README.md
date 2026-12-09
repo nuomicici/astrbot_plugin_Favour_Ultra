@@ -3,15 +3,15 @@
 
 # 可自定义好感度系统 (Favour Ultra)
 
-[![当前版本](https://img.shields.io/badge/当前版本v4.4.17-blue?style=for-the-badge)](CHANGELOG.md)
+[![当前版本](https://img.shields.io/badge/当前版本v4.5.0-blue?style=for-the-badge)](CHANGELOG.md)
 [![未来计划](https://img.shields.io/badge/未来计划-purple?style=for-the-badge)](#未来计划)
 [![来许愿！](https://img.shields.io/badge/来许愿！-ff69b4?style=for-the-badge)](#联系)
 
 <div align="left" style="width:70%">
 
-最新动态 (2026-11-24)
+最新动态 (2026-12-09)
 
-* **兼容 AstrBot v4.30.0+ 消息模块变更 (v4.4.17)**：适配 AstrBot `v4.30.0-beta.1` 移除 `bind_checkpoint_messages` / `is_checkpoint_message` 的变更，兼容新旧版本框架加载与历史上下文解析
+* **全面适配新版 AstrBot 与面板升级 (v4.5.0)**：修复新版 AstrBot（v4.30+）加载报错，全面支持 AstrBot `v4.29.0` 及以上版本；后台配置页更名为「好感度面板」并按新版规范升级，重载/卸载更稳定，原有好感度数据无损保留
 * **修复 QQ 官方机器人私信查询好感度返回适配器名问题 (v4.4.16)**：修复官方机器人私信时框架自动注入伪 At 导致查询命令误将适配器名 `qq_official` 判定为查询目标的问题，完善系统保留字与适配器过滤黑名单
 * **修复搭话失败问题 (v4.4.14)**：修复因构造事件管线操作不规范导致消息无法发送至协议端的问题
 * **旧版共享池迁移优化与面板改进 (v4.4.13)**：自动找回升级后未带上平台名称的旧版全局好感度数据；「数据中心」新增黄色提醒框与一键跳转迁移指引；修改配置后若改回原样，自动取消「未保存改动」提示

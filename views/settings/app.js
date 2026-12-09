@@ -33,31 +33,18 @@ async function waitForBridge(timeoutMs = 3000) {
 
 async function apiGet(endpoint, params = {}) {
   const bridge = getBridge();
-  if (bridge && typeof bridge.apiGet === 'function') {
-    return await bridge.apiGet(endpoint, params);
+  if (!bridge || typeof bridge.apiGet !== 'function') {
+    throw new Error('AstrBot Plugin View Bridge 未就绪，请通过 AstrBot WebUI 打开好感度面板');
   }
-  // 降级 Fetch
-  const qs = new URLSearchParams(params).toString();
-  const url = `/${PLUGIN_NAME}/${endpoint}${qs ? '?' + qs : ''}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
-  return await res.json();
+  return await bridge.apiGet(endpoint, params);
 }
 
 async function apiPost(endpoint, data = {}) {
   const bridge = getBridge();
-  if (bridge && typeof bridge.apiPost === 'function') {
-    return await bridge.apiPost(endpoint, data);
+  if (!bridge || typeof bridge.apiPost !== 'function') {
+    throw new Error('AstrBot Plugin View Bridge 未就绪，请通过 AstrBot WebUI 打开好感度面板');
   }
-  // 降级 Fetch
-  const url = `/${PLUGIN_NAME}/${endpoint}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
-  return await res.json();
+  return await bridge.apiPost(endpoint, data);
 }
 
 // ==================== 自定义弹窗 Modal 系统 ====================
@@ -196,7 +183,7 @@ async function init() {
     const verTag = document.getElementById('brand-version-tag');
     if (verTag) {
       const bridge = getBridge();
-      const ver = config._plugin_version || (bridge && bridge.context && bridge.context.version) || 'v4.4.13';
+      const ver = config._plugin_version || (bridge && bridge.context && bridge.context.version) || 'v4.5.0';
       verTag.textContent = ver.startsWith('v') ? ver : 'v' + ver;
     }
 
@@ -2697,6 +2684,12 @@ async function startApp() {
   const applyThemeFromContext = (ctx) => {
     if (ctx && typeof ctx.isDark === 'boolean') {
       document.documentElement.setAttribute('data-theme', ctx.isDark ? 'dark' : 'light');
+    }
+    if (bridge && typeof bridge.t === 'function') {
+      const localizedTitle = bridge.t('views.settings.title', '');
+      if (localizedTitle) {
+        document.title = localizedTitle;
+      }
     }
   };
   if (bridge) {

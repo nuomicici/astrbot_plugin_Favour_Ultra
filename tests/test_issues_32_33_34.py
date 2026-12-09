@@ -240,21 +240,28 @@ class Issues32To34Tests(unittest.IsolatedAsyncioTestCase):
                 await db.engine.dispose()
 
     def test_issue33_webui_switch_active_class_and_css(self):
-        app_js = (ROOT / "pages" / "settings" / "app.js").read_text(encoding="utf-8")
-        style_css = (ROOT / "pages" / "settings" / "style.css").read_text(encoding="utf-8")
+        app_js = (ROOT / "views" / "settings" / "app.js").read_text(encoding="utf-8")
+        style_css = (ROOT / "views" / "settings" / "style.css").read_text(encoding="utf-8")
+        index_html = (ROOT / "views" / "settings" / "index.html").read_text(encoding="utf-8")
 
         self.assertIn("card.classList.toggle('active', el.checked)", app_js)
         self.assertNotIn("\n.switch-card.active .switch-ctrl {", style_css)
         self.assertIn('input[type="checkbox"]:checked + .switch-card .switch-ctrl', style_css)
 
-        # 验证数据中心黄色提醒框与快速迁移指引、未保存改动回退检测与版本号 4.4.13
+        # 验证数据中心黄色提醒框与快速迁移指引、未保存改动回退检测与新版规范结构
         self.assertIn('id="legacy-global-alert"', app_js)
         self.assertIn('jumpToLegacyMigrate', app_js)
         self.assertIn('.legacy-global-alert', style_css)
         self.assertIn('function isConfigEqual(a, b)', app_js)
         self.assertIn('function syncDirtyState()', app_js)
+        self.assertIn('<script type="module" src="./app.js"></script>', index_html)
         meta_text = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: v4.4.13", meta_text)
+        self.assertIn('version: "v4.5.0"', meta_text)
+        self.assertIn("desc:", meta_text)
+        self.assertIn("views:", meta_text)
+        self.assertTrue((ROOT / "requirements.txt").is_file())
+        self.assertTrue((ROOT / ".gitignore").is_file())
+        self.assertTrue((ROOT / ".astrbot-plugin" / "i18n" / "zh-CN.json").is_file())
 
     async def test_issue34_mentioned_users_favour_context(self):
         stub = self._make_plugin_stub(is_global=False)

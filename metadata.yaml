@@ -1,7 +1,20 @@
 name: astrbot_plugin_Favour_Ultra
 display_name: 可自定义好感度系统
 author: "糯米茨"
-version: v4.4.17
-description: "专精好感度功能的系统，让你的bot在情感上更加真实——将好感度的处理交由AI自主决策，并配备后台可视化操作配置。又名好感度Ultra。"
-repo: https://github.com/nuomicici/astrbot_plugin_Favour_Ultra/
-astrbot_version: ">=4.24"
+version: "v4.5.0"
+desc: "专精好感度功能的系统，让你的bot在情感上更加真实——将好感度的处理交由AI自主决策，并配备后台可视化操作配置。又名好感度Ultra。"
+short_desc: "由 AI 自主决策的好感度与关系系统，配备 WebUI 可视化面板与主动搭话。"
+repo: https://github.com/nuomicici/astrbot_plugin_Favour_Ultra
+category: ai_context
+tags:
+  - favour
+  - affection
+  - relationship
+  - active-chat
+  - roleplay
+astrbot_version: ">=4.29.0,<5"
+views:
+  - name: settings
+    target: plugin_page
+    title: 好感度面板
+    description: 好感度系统可视化配置、数据中心、迁移同步与备份管理面板
