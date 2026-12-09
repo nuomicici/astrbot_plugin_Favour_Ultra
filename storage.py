@@ -89,6 +89,13 @@ class FavourDBManager:
         self.max_val = max_val
         logger.debug(f"[DB边界] 好感度上下限已更新为 [{min_val}, {max_val}]")
 
+    async def close(self) -> None:
+        """关闭数据库连接池，供插件 terminate() 生命周期释放资源。"""
+        try:
+            await self.engine.dispose()
+        except Exception as e:
+            logger.warning(f"关闭好感度数据库连接池失败: {e}")
+
     async def init_db(self):
         """初始化数据库表并执行必要的迁移"""
         if self._initialized:

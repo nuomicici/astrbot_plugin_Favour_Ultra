@@ -13,18 +13,58 @@ from datetime import datetime, timedelta
 import asyncio
 
 from astrbot.api import logger
-from astrbot.core.message.components import Plain, At
-from astrbot.core.platform.astr_message_event import AstrMessageEvent
-from astrbot.api.star import Star, register, Context
+from astrbot.api.star import Star, Context
 from astrbot.api.provider import ProviderRequest, LLMResponse
-from astrbot.api.event import filter
-from astrbot.core.agent.message import (
-    TextPart,
-    Message,
-    bind_checkpoint_messages,
-    is_checkpoint_message,
-)
-from astrbot.core.utils.session_waiter import session_waiter, SessionController
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.message_components import Plain, At
+
+try:
+    from astrbot.api.agents import TextPart
+except ImportError:
+    from astrbot.core.agent.message import TextPart
+
+try:
+    from astrbot.api.agents import Message
+except ImportError:
+    from astrbot.core.agent.message import Message
+
+try:
+    from astrbot.core.agent.message import (
+        bind_checkpoint_messages,
+        is_checkpoint_message,
+    )
+except ImportError:
+    bind_checkpoint_messages = None
+    is_checkpoint_message = None
+
+try:
+    from astrbot.core.agent.message import load_messages as _load_agent_messages
+except ImportError:
+    _load_agent_messages = None
+
+try:
+    from astrbot.api.util import session_waiter, SessionController
+except ImportError:
+    from astrbot.core.utils.session_waiter import session_waiter, SessionController
+
+try:
+    from astrbot.api.util import get_astrbot_data_path
+except ImportError:
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+    except ImportError:
+        get_astrbot_data_path = None
+
+try:
+    from astrbot.api.web import (
+        json_response as _astrbot_json_response,
+        request as _astrbot_web_request,
+    )
+    _USE_ASTRBOT_WEB_API = True
+except ImportError:
+    _astrbot_json_response = None
+    _astrbot_web_request = None
+    _USE_ASTRBOT_WEB_API = False
 
 from .utils import is_valid_userid
 from .permissions import PermLevel, PermissionManager
@@ -37,10 +77,18 @@ class FavourManagerTool(Star):
     def __init__(self, context: Context, config: Optional[Dict] = None):
         super().__init__(context)
         
-        # 使用 PluginConfigManager 绕过框架配置逻辑
+        # 使用 PluginConfigManager 管理插件独立配置文件（优先统一使用 AstrBot 官方 data 目录）
         plugin_dir = Path(__file__).parent
-        context_data_dir = Path(context.get_config().get("data", "./data")) if context.get_config() else None
-        self.config_mgr = PluginConfigManager(plugin_dir, context_data_dir)
+        if callable(get_astrbot_data_path):
+            astrbot_data_dir = Path(get_astrbot_data_path())
+        else:
+            raw_data_dir = (
+                context.get_config().get("data")
+                if context.get_config()
+                else None
+            )
+            astrbot_data_dir = Path(raw_data_dir) if raw_data_dir else plugin_dir.parent.parent
+        self.config_mgr = PluginConfigManager(plugin_dir, astrbot_data_dir)
         self.config = self.config_mgr.load_or_create()
         
         # 如果传入了框架的 config（初次安装），将其迁移
@@ -148,13 +196,13 @@ class FavourManagerTool(Star):
             level_threshold=self.perm_level_threshold
         )
 
-        # 数据库初始化
-        self.data_dir = Path(context.get_config().get("plugin.data_dir", "./data")) / "plugin_data" / "astrbot_plugin_favour_ultra"
+        # 数据库初始化（与配置管理器统一落在 data/plugin_data/astrbot_plugin_favour_ultra）
+        self.data_dir = astrbot_data_dir / "plugin_data" / "astrbot_plugin_favour_ultra"
         self.db_manager = FavourDBManager(self.data_dir, self.min_favour_value, self.max_favour_value)
         self.db_manager.platform_resolver = self._get_known_platform_ids
         
         # 异步初始化数据库和迁移数据
-        asyncio.create_task(self._init_storage())
+        self._init_storage_task: Optional[asyncio.Task] = asyncio.create_task(self._init_storage())
         
         # 启动衰减调度器
         self._decay_task: Optional[asyncio.Task] = None
@@ -244,19 +292,32 @@ class FavourManagerTool(Star):
         self.consecutive_decreases: Dict[str, int] = {} # 记录连续降低次数
 
     async def terminate(self):
-        """插件卸载/重载时取消所有调度器任务，防止旧任务泄漏。"""
+        """插件卸载/重载时取消所有后台任务并释放数据库连接池，防止资源泄漏。"""
         #################
-        for task in (self._decay_task, self._active_chat_task, self._backup_task):
+        for task in (
+            getattr(self, "_init_storage_task", None),
+            getattr(self, "_decay_task", None),
+            getattr(self, "_active_chat_task", None),
+            getattr(self, "_backup_task", None),
+        ):
             if task and not task.done():
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+        self._init_storage_task = None
         self._decay_task = None
         self._active_chat_task = None
         self._backup_task = None
-        logger.info("好感度插件调度器已全部取消。")
+        db_mgr = getattr(self, "db_manager", None)
+        if db_mgr is not None:
+            close_fn = getattr(db_mgr, "close", None)
+            if callable(close_fn):
+                await close_fn()
+            elif getattr(db_mgr, "engine", None) is not None:
+                await db_mgr.engine.dispose()
+        logger.info("好感度插件后台任务与数据库连接池已全部释放。")
         #################
 
     def _get_known_platform_ids(self) -> set:
@@ -663,8 +724,11 @@ class FavourManagerTool(Star):
                             # 使用合成事件推入框架管线（替代直接调用 LLM + send_message）
                             # 好处：persona、上下文、分段插件全部自动生效
                             try:
-                                from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
-                                from astrbot.core.platform.message_type import MessageType
+                                try:
+                                    from astrbot.api.platform import AstrBotMessage, MessageMember, MessageType
+                                except ImportError:
+                                    from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
+                                    from astrbot.core.platform.message_type import MessageType
 
                                 last_event = self._last_events.get(session_id)
                                 # 平台级缓存兜底：无会话事件时用同平台其他会话的信息
@@ -852,6 +916,10 @@ class FavourManagerTool(Star):
         except Exception as e:
             logger.warning(f"[自动备份] 配置备份失败: {e}")
 
+    def _get_conversation_manager(self):
+        """获取对话管理器（优先使用 v4.30+ context.conversations，向下兼容 conversation_manager）。"""
+        return getattr(self.context, "conversations", None) or getattr(self.context, "conversation_manager", None)
+
     async def _get_history_contexts(self, session_id: str, max_turns: int = 20) -> List[Message]:
         """读取会话当前对话的历史并转为 list[Message]，供 llm_generate 的 contexts 参数。
 
@@ -859,7 +927,9 @@ class FavourManagerTool(Star):
         历史为空或读取失败时返回空列表，由调用方决定是否注入。
         """
         try:
-            conv_mgr = self.context.conversation_manager
+            conv_mgr = self._get_conversation_manager()
+            if conv_mgr is None:
+                return []
             curr_cid = await conv_mgr.get_curr_conversation_id(session_id)
             if not curr_cid:
                 return []
@@ -869,12 +939,23 @@ class FavourManagerTool(Star):
             history_dicts = json.loads(conversation.history)
             if not isinstance(history_dicts, list) or not history_dicts:
                 return []
-            # 过滤内部 checkpoint 消息，并用 bind_checkpoint_messages 绑定 checkpoint
-            history_dicts = [m for m in history_dicts if not is_checkpoint_message(m)]
+            # 过滤内部 checkpoint 消息（兼容 v4.30+ 移除 bind_checkpoint_messages / is_checkpoint_message）
+            if is_checkpoint_message is not None:
+                history_dicts = [m for m in history_dicts if not is_checkpoint_message(m)]
+            else:
+                history_dicts = [
+                    m for m in history_dicts
+                    if not (isinstance(m, dict) and m.get("role") == "_checkpoint")
+                ]
             # 截取最近若干轮，避免超长
             if len(history_dicts) > max_turns * 2:
                 history_dicts = history_dicts[-(max_turns * 2):]
-            messages = bind_checkpoint_messages(history_dicts)
+            if bind_checkpoint_messages is not None:
+                messages = bind_checkpoint_messages(history_dicts)
+            elif _load_agent_messages is not None:
+                messages = _load_agent_messages(history_dicts)
+            else:
+                messages = [Message.model_validate(m) for m in history_dicts]
             return messages
         except Exception as e:
             logger.warning(f"[搭话上下文] 读取会话 {session_id} 历史失败，将不带上下文搭话: {e}")
@@ -1050,7 +1131,6 @@ class FavourManagerTool(Star):
         is_group_session = "GroupMessage" in str(session_id)
         need_at = self.active_chat_group_at and is_group_session and bool(user_id)
 
-        from astrbot.api.event import MessageChain
         first_sent = False
         for i, seg in enumerate(final_segments):
             restored = restore_blocks(seg).strip()
@@ -1079,7 +1159,9 @@ class FavourManagerTool(Star):
         # 区分用户发送与系统发送：主动搭话是系统触发，用一条 user 消息表示"系统搭话指令"，
         # 一条 assistant 消息记录 Bot 的搭话内容，便于后续 LLM 对话引用。
         try:
-            conv_mgr = self.context.conversation_manager
+            conv_mgr = self._get_conversation_manager()
+            if conv_mgr is None:
+                return
             curr_cid = await conv_mgr.get_curr_conversation_id(session_id)
             if not curr_cid:
                 # 该会话尚无当前对话（搭话可能是首次"交互"），创建新对话以保证历史写入
@@ -1177,34 +1259,55 @@ class FavourManagerTool(Star):
                     return m.group(1).strip()
         except Exception as e:
             logger.debug(f"读取插件版本号失败: {e}")
-        return "v4.4.16"
+        return "v4.5.0"
+
+    def _web_json(self, data: Any, status_code: int = 200):
+        """统一构建 Web API JSON 响应（优先使用 astrbot.api.web.json_response，兼容旧版 Quart）。"""
+        if _USE_ASTRBOT_WEB_API and _astrbot_json_response is not None:
+            return _astrbot_json_response(data, status_code=status_code)
+        try:
+            from quart import jsonify
+            resp = jsonify(data)
+            return resp if status_code == 200 else (resp, status_code)
+        except ImportError:
+            return (
+                json.dumps(data, ensure_ascii=False),
+                status_code,
+                {"Content-Type": "application/json"},
+            )
+
+    def _web_request_method(self) -> str:
+        """获取当前 Web API 请求方法（优先使用 astrbot.api.web.request，兼容旧版 Quart）。"""
+        if _USE_ASTRBOT_WEB_API and _astrbot_web_request is not None:
+            return _astrbot_web_request.method
+        from quart import request
+        return request.method
+
+    async def _web_request_json(self) -> Any:
+        """解析当前 Web API JSON 请求体（优先使用 astrbot.api.web.request.json()，兼容旧版 Quart）。"""
+        if _USE_ASTRBOT_WEB_API and _astrbot_web_request is not None:
+            return await _astrbot_web_request.json(default=None)
+        from quart import request
+        return await request.get_json()
 
     async def _api_get_config(self):
         """GET /config → 返回当前完整配置与实际插件版本"""
-        try:
-            from quart import jsonify
-            resp = dict(self.config_mgr.config)
-            resp["_plugin_version"] = self._get_plugin_version()
-            return jsonify(resp)
-        except ImportError:
-            import json as _json
-            resp = dict(self.config_mgr.config)
-            resp["_plugin_version"] = self._get_plugin_version()
-            return _json.dumps(resp, ensure_ascii=False), 200, {"Content-Type": "application/json"}
+        resp = dict(self.config_mgr.config)
+        resp["_plugin_version"] = self._get_plugin_version()
+        return self._web_json(resp)
 
     async def _api_save_config(self):
         """POST /config → 验证并保存配置"""
-        from quart import request, jsonify
         try:
-            data = await request.get_json()
+            data = await self._web_request_json()
             if not data or not isinstance(data, dict):
-                return jsonify({"success": False, "error": "无效的请求数据"}), 400
+                return self._web_json({"success": False, "error": "无效的请求数据"}, 400)
 
             data.pop("_plugin_version", None)
             logger.debug(f"[配置保存] 收到 WebUI 配置保存请求，共 {len(data)} 个顶级字段。")
             success = self.config_mgr.update_from_webui(data)
             if not success:
-                return jsonify({"success": False, "error": "配置验证失败（分级至少3个，第8个起desc必填）"}), 400
+                return self._web_json({"success": False, "error": "配置验证失败（分级至少3个，第8个起desc必填）"}, 400)
 
             # 运行时更新：重新读取配置到 self 属性
             self._reload_config_from_manager()
@@ -1219,20 +1322,19 @@ class FavourManagerTool(Star):
             # 热重启调度器：取消旧任务，按新配置启动
             await self._restart_schedulers()
 
-            logger.info("WebUI Pages 配置已更新并保存（含调度器热重启）。")
-            return jsonify({"success": True})
+            logger.info("WebUI 好感度面板配置已更新并保存（含调度器热重启）。")
+            return self._web_json({"success": True})
         except Exception as e:
             logger.error(f"保存配置失败: {e}\n{traceback.format_exc()}")
-            return jsonify({"success": False, "error": str(e)}), 500
+            return self._web_json({"success": False, "error": str(e)}, 500)
 
     # ==================== 数据管理 API ====================
     #################
 
     async def _api_datarecords(self):
         """GET+POST /datarecords → 数据管理统一入口"""
-        from quart import request, jsonify
         try:
-            if request.method == "GET":
+            if self._web_request_method() == "GET":
                 all_records = await self.db_manager.get_all_records()
                 global_list = []
                 non_global_list = []
@@ -1260,12 +1362,12 @@ class FavourManagerTool(Star):
                         base["session_id"] = r.session_id
                         non_global_list.append(base)
 
-                return jsonify({"global": global_list, "non_global": non_global_list})
+                return self._web_json({"global": global_list, "non_global": non_global_list})
 
             # POST
-            data = await request.get_json()
+            data = await self._web_request_json()
             if not data or "action" not in data or "id" not in data:
-                return jsonify({"success": False, "error": "缺少 action 或 id"}), 400
+                return self._web_json({"success": False, "error": "缺少 action 或 id"}, 400)
 
             action = data["action"]
             record_id = int(data["id"])
@@ -1279,7 +1381,7 @@ class FavourManagerTool(Star):
                     logger.info(f"[数据管理] 已删除记录 #{record_id}")
                     if victim:
                         await self._propagate_favour_sync(victim.user_id, victim.session_id, delete=True)
-                return jsonify({"success": ok})
+                return self._web_json({"success": ok})
 
             elif action == "update":
                 updates = {}
@@ -1293,7 +1395,7 @@ class FavourManagerTool(Star):
                             val = bool(val)
                         updates[field] = val
                 if not updates:
-                    return jsonify({"success": False, "error": "无可更新字段"}), 400
+                    return self._web_json({"success": False, "error": "无可更新字段"}, 400)
                 # 更新前取 session/user 以便同步
                 all_recs = await self.db_manager.get_all_records()
                 src_rec = next((r for r in all_recs if r.id == record_id), None)
@@ -1307,22 +1409,21 @@ class FavourManagerTool(Star):
                             relationship=updates.get("relationship"),
                             is_unique=updates.get("is_unique"),
                         )
-                return jsonify({"success": ok})
+                return self._web_json({"success": ok})
 
             else:
-                return jsonify({"success": False, "error": f"未知操作: {action}"}), 400
+                return self._web_json({"success": False, "error": f"未知操作: {action}"}, 400)
 
         except Exception as e:
             logger.error(f"数据管理操作失败: {e}\n{traceback.format_exc()}")
-            return jsonify({"success": False, "error": str(e)}), 500
+            return self._web_json({"success": False, "error": str(e)}, 500)
 
     async def _api_backups(self):
         """GET+POST /backups → 备份管理"""
-        from quart import request, jsonify
         try:
-            if request.method == "GET":
+            if self._web_request_method() == "GET":
                 backups = await self.db_manager.list_backups()
-                return jsonify({
+                return self._web_json({
                     "backups": backups,
                     "config": {
                         "enabled": self.backup_enabled,
@@ -1331,9 +1432,9 @@ class FavourManagerTool(Star):
                     }
                 })
 
-            data = await request.get_json()
+            data = await self._web_request_json()
             if not data or "action" not in data:
-                return jsonify({"success": False, "error": "缺少 action"}), 400
+                return self._web_json({"success": False, "error": "缺少 action"}, 400)
 
             action = data["action"]
 
@@ -1341,29 +1442,29 @@ class FavourManagerTool(Star):
                 path = await self.db_manager.auto_backup()
                 if path:
                     await self.db_manager.cleanup_old_backups(self.backup_retention_hours)
-                    return jsonify({"success": True, "path": path})
-                return jsonify({"success": False, "error": "备份失败"})
+                    return self._web_json({"success": True, "path": path})
+                return self._web_json({"success": False, "error": "备份失败"})
 
             elif action == "restore":
                 filename = data.get("filename", "")
                 if not filename:
-                    return jsonify({"success": False, "error": "缺少文件名"}), 400
+                    return self._web_json({"success": False, "error": "缺少文件名"}, 400)
                 ok, msg = await self.db_manager.restore_backup(filename)
-                return jsonify({"success": ok, "message": msg})
+                return self._web_json({"success": ok, "message": msg})
 
             elif action == "delete":
                 filename = data.get("filename", "")
                 if not filename:
-                    return jsonify({"success": False, "error": "缺少文件名"}), 400
+                    return self._web_json({"success": False, "error": "缺少文件名"}, 400)
                 ok, msg = await self.db_manager.delete_backup(filename)
-                return jsonify({"success": ok, "message": msg})
+                return self._web_json({"success": ok, "message": msg})
 
             else:
-                return jsonify({"success": False, "error": f"未知操作: {action}"}), 400
+                return self._web_json({"success": False, "error": f"未知操作: {action}"}, 400)
 
         except Exception as e:
             logger.error(f"备份管理操作失败: {e}\n{traceback.format_exc()}")
-            return jsonify({"success": False, "error": str(e)}), 500
+            return self._web_json({"success": False, "error": str(e)}, 500)
 
     # ==================== 会话迁移 / 复制 / 完全同步 ====================
 
@@ -1502,9 +1603,8 @@ class FavourManagerTool(Star):
 
     async def _api_sessions(self):
         """GET/POST /sessions → 会话列表、预览、复制、迁移。"""
-        from quart import request, jsonify
         try:
-            if request.method == "GET":
+            if self._web_request_method() == "GET":
                 sessions = await self.db_manager.list_sessions()
                 # 补充运行时缓存中见过但尚无 DB 记录的 UMO（如 webchat）
                 known = {s["session_id"] for s in sessions}
@@ -1539,11 +1639,11 @@ class FavourManagerTool(Star):
                             "from_cache": True,
                         })
                         known.add(plat)
-                return jsonify({"sessions": sessions})
+                return self._web_json({"sessions": sessions})
 
-            data = await request.get_json()
+            data = await self._web_request_json()
             if not data or "action" not in data:
-                return jsonify({"success": False, "error": "缺少 action"}), 400
+                return self._web_json({"success": False, "error": "缺少 action"}, 400)
 
             action = data["action"]
             source = self._normalize_umo(data.get("source", "") or data.get("source_umo", ""))
@@ -1554,29 +1654,28 @@ class FavourManagerTool(Star):
 
             if action == "preview":
                 if not source:
-                    return jsonify({"success": False, "error": "缺少 source UMO"}), 400
+                    return self._web_json({"success": False, "error": "缺少 source UMO"}, 400)
                 preview = await self.db_manager.preview_session(source)
-                return jsonify({"success": True, **preview})
+                return self._web_json({"success": True, **preview})
 
             if action == "copy":
                 ok, msg, count = await self.db_manager.copy_session(source, target, mode=mode)
-                return jsonify({"success": ok, "message": msg, "count": count})
+                return self._web_json({"success": ok, "message": msg, "count": count})
 
             if action == "migrate":
                 ok, msg, count = await self.db_manager.migrate_session(source, target, mode=mode)
-                return jsonify({"success": ok, "message": msg, "count": count})
+                return self._web_json({"success": ok, "message": msg, "count": count})
 
-            return jsonify({"success": False, "error": f"未知操作: {action}"}), 400
+            return self._web_json({"success": False, "error": f"未知操作: {action}"}, 400)
         except Exception as e:
             logger.error(f"会话操作失败: {e}\n{traceback.format_exc()}")
-            return jsonify({"success": False, "error": str(e)}), 500
+            return self._web_json({"success": False, "error": str(e)}, 500)
 
     async def _api_session_sync(self):
         """GET/POST /session_sync → 完全同步对管理。"""
-        from quart import request, jsonify
         try:
-            if request.method == "GET":
-                return jsonify({
+            if self._web_request_method() == "GET":
+                return self._web_json({
                     "pairs": self.session_sync_pairs or [],
                     "hint": (
                         "UMO 格式: platform:MessageType:target_id\n"
@@ -1586,55 +1685,55 @@ class FavourManagerTool(Star):
                     ),
                 })
 
-            data = await request.get_json()
+            data = await self._web_request_json()
             if not data or "action" not in data:
-                return jsonify({"success": False, "error": "缺少 action"}), 400
+                return self._web_json({"success": False, "error": "缺少 action"}, 400)
 
             action = data["action"]
 
             if action == "save":
                 pairs = data.get("pairs", [])
                 if not isinstance(pairs, list):
-                    return jsonify({"success": False, "error": "pairs 必须是数组"}), 400
+                    return self._web_json({"success": False, "error": "pairs 必须是数组"}, 400)
                 self._save_session_sync_pairs(pairs)
-                return jsonify({"success": True, "pairs": self.session_sync_pairs})
+                return self._web_json({"success": True, "pairs": self.session_sync_pairs})
 
             if action == "add":
                 a = self._normalize_umo(data.get("a", ""))
                 b = self._normalize_umo(data.get("b", ""))
                 if not a or not b or a == b:
-                    return jsonify({"success": False, "error": "需要两个不同的 UMO（a/b）"}), 400
+                    return self._web_json({"success": False, "error": "需要两个不同的 UMO（a/b）"}, 400)
                 pairs = list(self.session_sync_pairs or [])
                 # 去重（无向）
                 for p in pairs:
                     pa, pb = self._normalize_umo(p.get("a", "")), self._normalize_umo(p.get("b", ""))
                     if {pa, pb} == {a, b}:
-                        return jsonify({"success": False, "error": "该同步对已存在"}), 400
+                        return self._web_json({"success": False, "error": "该同步对已存在"}, 400)
                 pairs.append({
                     "a": a, "b": b,
                     "enabled": bool(data.get("enabled", True)),
                     "note": str(data.get("note", "") or ""),
                 })
                 self._save_session_sync_pairs(pairs)
-                return jsonify({"success": True, "pairs": self.session_sync_pairs})
+                return self._web_json({"success": True, "pairs": self.session_sync_pairs})
 
             if action == "remove":
                 idx = data.get("index")
                 pairs = list(self.session_sync_pairs or [])
                 if idx is None or not isinstance(idx, int) or idx < 0 or idx >= len(pairs):
-                    return jsonify({"success": False, "error": "无效 index"}), 400
+                    return self._web_json({"success": False, "error": "无效 index"}, 400)
                 pairs.pop(idx)
                 self._save_session_sync_pairs(pairs)
-                return jsonify({"success": True, "pairs": self.session_sync_pairs})
+                return self._web_json({"success": True, "pairs": self.session_sync_pairs})
 
             if action == "toggle":
                 idx = data.get("index")
                 pairs = list(self.session_sync_pairs or [])
                 if idx is None or not isinstance(idx, int) or idx < 0 or idx >= len(pairs):
-                    return jsonify({"success": False, "error": "无效 index"}), 400
+                    return self._web_json({"success": False, "error": "无效 index"}, 400)
                 pairs[idx]["enabled"] = not pairs[idx].get("enabled", True)
                 self._save_session_sync_pairs(pairs)
-                return jsonify({"success": True, "pairs": self.session_sync_pairs})
+                return self._web_json({"success": True, "pairs": self.session_sync_pairs})
 
             if action == "sync_now":
                 # 立即将 a 的全量数据 merge 到 b，再将 b merge 到 a（取各自最新？）
@@ -1643,7 +1742,7 @@ class FavourManagerTool(Star):
                 b = self._normalize_umo(data.get("b", ""))
                 direction = data.get("direction", "a_to_b")  # a_to_b | b_to_a | both
                 if not a or not b:
-                    return jsonify({"success": False, "error": "缺少 a/b UMO"}), 400
+                    return self._web_json({"success": False, "error": "缺少 a/b UMO"}, 400)
                 results = []
                 if direction in ("a_to_b", "both"):
                     ok, msg, cnt = await self.db_manager.copy_session(a, b, mode="merge")
@@ -1651,12 +1750,12 @@ class FavourManagerTool(Star):
                 if direction in ("b_to_a", "both"):
                     ok, msg, cnt = await self.db_manager.copy_session(b, a, mode="merge")
                     results.append({"dir": "b→a", "success": ok, "message": msg, "count": cnt})
-                return jsonify({"success": all(r["success"] for r in results) if results else False, "results": results})
+                return self._web_json({"success": all(r["success"] for r in results) if results else False, "results": results})
 
-            return jsonify({"success": False, "error": f"未知操作: {action}"}), 400
+            return self._web_json({"success": False, "error": f"未知操作: {action}"}, 400)
         except Exception as e:
             logger.error(f"会话同步管理失败: {e}\n{traceback.format_exc()}")
-            return jsonify({"success": False, "error": str(e)}), 500
+            return self._web_json({"success": False, "error": str(e)}, 500)
 
     def _reload_config_from_manager(self) -> None:
         """从 PluginConfigManager 重新加载配置到实例属性。"""
