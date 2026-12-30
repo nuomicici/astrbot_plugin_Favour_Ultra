@@ -15,6 +15,8 @@ from datetime import datetime
 
 from astrbot.api import logger
 
+from .session_sync import normalize_sync_pairs, validate_sync_pair
+
 # ==================== 默认配置 ====================
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -107,8 +109,27 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
     # 好感度查询权限开关
     "query_permission": {
-        "group_normal_user": True,   # 群聊普通用户可否查询
-        "private_normal_user": True, # 私聊普通用户可否查询
+        "group_normal_user": True,        # 群聊普通用户可否查询自己
+        "private_normal_user": True,      # 私聊普通用户可否查询自己
+        "allow_query_others": False,      # 普通用户可否查询他人好感度（关闭时仅管理员可查他人）
+        "allow_query_current_list": False, # 普通用户可否使用「查询当前/本群好感度」批量列表（关闭时仅管理员可查）
+    },
+
+    # 按人格独立配置（好感分级 & 判定规则）
+    # enabled=False 时所有人格共用全局配置；开启后，profiles 中对应 persona_id 的自定义项优先于全局默认。
+    # profiles 示例:
+    # {
+    #   "高冷大小姐": {
+    #     "use_custom_mode": True,
+    #     "favour_mode": "custom",
+    #     "favour_mode_custom_prompt": "...",
+    #     "use_custom_levels": True,
+    #     "favour_levels": [...]
+    #   }
+    # }
+    "persona_overrides": {
+        "enabled": False,
+        "profiles": {},
     },
 
     # 高级配置
@@ -159,8 +180,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "retention_hours": 24,
     },
 
-    # 会话完全同步：成对 UMO 双向同步好感度/关系/用户字段
-    # 每项: {"a": "platform:type:id", "b": "webchat:FriendMessage:xxx", "enabled": true, "note": ""}
+    # 会话同步规则：支持精确/通配符/正则、双向或单向、指定 UID、仅同步已有成员或首次插入拉取
+    # 每项: {
+    #   "a": "platform:type:id", "b": "webchat:FriendMessage:xxx",
+    #   "match_mode": "exact"|"wildcard"|"regex",
+    #   "direction": "both"|"a_to_b"|"b_to_a",
+    #   "sync_scope": "all"|"existing_only"|"existing_or_insert",
+    #   "uid_filter": [], "enabled": true, "note": ""
+    # }
     "session_sync": {
         "pairs": [],
     },
@@ -415,6 +442,34 @@ class PluginConfigManager:
                 ac["llm_prompt"] = DEFAULT_CONFIG["active_chat"]["llm_prompt"]
                 logger.info("[配置升级] 主动搭话提示词已更新为新版默认（含群组场景说明）。")
 
+        if "session_sync" in config and isinstance(config["session_sync"], dict):
+            pairs = config["session_sync"].get("pairs", [])
+            config["session_sync"]["pairs"] = normalize_sync_pairs(pairs)
+
+        if "persona_overrides" in config and isinstance(config["persona_overrides"], dict):
+            po = config["persona_overrides"]
+            po["enabled"] = bool(po.get("enabled", False))
+            raw_profiles = po.get("profiles")
+            cleaned_profiles: Dict[str, Any] = {}
+            if isinstance(raw_profiles, dict):
+                for pid, prof in raw_profiles.items():
+                    pid_str = str(pid or "").strip()
+                    if not pid_str or not isinstance(prof, dict):
+                        continue
+                    mode = str(prof.get("favour_mode") or DEFAULT_CONFIG["favour_mode"]).strip().lower()
+                    if mode not in ("galgame", "realistic", "custom"):
+                        mode = DEFAULT_CONFIG["favour_mode"]
+                    lv_raw = prof.get("favour_levels")
+                    lv_norm = self._normalize_favour_levels(lv_raw) if lv_raw is not None else []
+                    cleaned_profiles[pid_str] = {
+                        "use_custom_mode": bool(prof.get("use_custom_mode", False)),
+                        "favour_mode": mode,
+                        "favour_mode_custom_prompt": str(prof.get("favour_mode_custom_prompt") or ""),
+                        "use_custom_levels": bool(prof.get("use_custom_levels", False)),
+                        "favour_levels": lv_norm if isinstance(lv_norm, list) else [],
+                    }
+            po["profiles"] = cleaned_profiles
+
         return config
 
     def _migrate_old_config(self, old: Dict[str, Any]) -> Dict[str, Any]:
@@ -526,16 +581,34 @@ class PluginConfigManager:
             self.load_or_create()
         return self._config
 
+    def _validate_levels_list(self, levels: Any, scope_label: str = "全局") -> Tuple[bool, str]:
+        """校验一份好感度分级列表是否合法（至少3个分级，第8个起 desc 必填）。"""
+        if not isinstance(levels, list) or len(levels) < 3:
+            return False, f"{scope_label}好感度分级至少需要 3 个"
+        for i, lv in enumerate(levels):
+            if not isinstance(lv, dict):
+                return False, f"{scope_label}第 {i+1} 个分级数据格式无效"
+            if i >= 7:  # 第8个起（index 7+）
+                if not str(lv.get("desc", "") or "").strip():
+                    return False, f"{scope_label}第 {i+1} 个分级（{lv.get('name', '未命名')}）的描述为必填项"
+            lv.setdefault("name", f"等级{i+1}")
+            lv.setdefault("desc", "")
+        return True, ""
+
     def update_from_webui(self, webui_config: Dict[str, Any]) -> bool:
         """
         从 WebUI 接收配置更新并保存。
-        验证分级配置合法性（至少3个分级，第8个起必填desc）。
-        Returns: True 表示保存成功。
+        验证分级配置合法性（至少3个分级，第8个起必填desc），以及按人格覆盖配置、同步对正则合法性。
+        Returns: True 表示保存成功（失败原因记录于 self.last_validation_error）。
         """
-        # 验证分级配置
+        self.last_validation_error: str = ""
+
+        # 验证全局分级配置
         levels = webui_config.get("favour_levels", [])
-        if len(levels) < 3:
-            logger.error("好感度分级至少需要3个，保存失败。")
+        ok, err = self._validate_levels_list(levels, "全局")
+        if not ok:
+            self.last_validation_error = err
+            logger.error(f"{err}，保存失败。")
             return False
 
         # 验证动态提示词注入模板：必须保留全部占位符
@@ -544,22 +617,73 @@ class PluginConfigManager:
             tpl = adv.get("dynamic_prompt_template")
             missing = get_missing_dynamic_prompt_placeholders(tpl)
             if missing:
-                logger.error(
-                    f"动态提示词注入模板缺少占位符: {', '.join(missing)}，保存失败。"
-                )
+                self.last_validation_error = f"动态提示词注入模板缺少占位符: {', '.join(missing)}"
+                logger.error(f"{self.last_validation_error}，保存失败。")
                 return False
 
-        for i, lv in enumerate(levels):
-            if i >= 7:  # 第8个起（index 7+）
-                if not lv.get("desc", "").strip():
-                    logger.error(f"第 {i+1} 个分级（{lv.get('name', '未命名')}）的描述为必填项，保存失败。")
+        # 验证按人格独立配置
+        po = webui_config.get("persona_overrides")
+        normalized_profiles: Optional[Dict[str, Any]] = None
+        if isinstance(po, dict):
+            raw_profiles = po.get("profiles") or {}
+            if not isinstance(raw_profiles, dict):
+                self.last_validation_error = "persona_overrides.profiles 必须是对象"
+                logger.error(f"{self.last_validation_error}，保存失败。")
+                return False
+            normalized_profiles = {}
+            for pid, prof in raw_profiles.items():
+                pid_str = str(pid or "").strip()
+                if not pid_str or not isinstance(prof, dict):
+                    continue
+                use_custom_mode = bool(prof.get("use_custom_mode", False))
+                use_custom_levels = bool(prof.get("use_custom_levels", False))
+                mode = str(prof.get("favour_mode") or "galgame").strip().lower()
+                if mode not in ("galgame", "realistic", "custom"):
+                    mode = "galgame"
+                p_levels = prof.get("favour_levels") or []
+                if use_custom_levels:
+                    lv_ok, lv_err = self._validate_levels_list(p_levels, f"人格「{pid_str}」")
+                    if not lv_ok:
+                        self.last_validation_error = lv_err
+                        logger.error(f"{lv_err}，保存失败。")
+                        return False
+                # 如果两个子开关都关且无自定义内容，不强制保留空壳，也可保留以便 UI 展示
+                normalized_profiles[pid_str] = {
+                    "use_custom_mode": use_custom_mode,
+                    "favour_mode": mode,
+                    "favour_mode_custom_prompt": str(prof.get("favour_mode_custom_prompt") or ""),
+                    "use_custom_levels": use_custom_levels,
+                    "favour_levels": p_levels if isinstance(p_levels, list) else [],
+                }
+
+        # 验证同步对（若随配置提交）
+        ss = webui_config.get("session_sync")
+        normalized_pairs: Optional[List[Dict[str, Any]]] = None
+        if isinstance(ss, dict) and "pairs" in ss:
+            raw_pairs = ss.get("pairs") or []
+            if not isinstance(raw_pairs, list):
+                self.last_validation_error = "session_sync.pairs 必须是数组"
+                logger.error(f"{self.last_validation_error}，保存失败。")
+                return False
+            normalized_pairs = []
+            for idx, p in enumerate(raw_pairs):
+                p_ok, p_err, p_norm = validate_sync_pair(p)
+                if not p_ok or p_norm is None:
+                    self.last_validation_error = f"第 {idx+1} 条同步规则无效: {p_err}"
+                    logger.error(f"{self.last_validation_error}，保存失败。")
                     return False
-            # 确保必要字段存在
-            lv.setdefault("name", f"等级{i+1}")
-            lv.setdefault("desc", "")
+                normalized_pairs.append(p_norm)
 
         self._config = self._deep_merge(self._config, webui_config)
         self._config["favour_levels"] = levels  # 确保分级完全按 WebUI 的来
+        if normalized_profiles is not None:
+            self._config.setdefault("persona_overrides", {})
+            self._config["persona_overrides"]["enabled"] = bool(po.get("enabled", False))
+            # 全量替换 profiles，支持在 WebUI 中删除某个人格的独立配置
+            self._config["persona_overrides"]["profiles"] = normalized_profiles
+        if normalized_pairs is not None:
+            self._config.setdefault("session_sync", {})
+            self._config["session_sync"]["pairs"] = normalized_pairs
         self._save()
         logger.info("配置已通过 WebUI 更新并保存。")
         return True

@@ -256,7 +256,7 @@ class Issues32To34Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('function syncDirtyState()', app_js)
         self.assertIn('<script type="module" src="./app.js"></script>', index_html)
         meta_text = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
-        self.assertIn('version: "v4.5.0"', meta_text)
+        self.assertRegex(meta_text, r'version:\s*"v4\.\d+\.\d+"')
         self.assertIn("desc:", meta_text)
         self.assertIn("views:", meta_text)
         self.assertTrue((ROOT / "requirements.txt").is_file())

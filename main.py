@@ -70,6 +70,14 @@ from .utils import is_valid_userid
 from .permissions import PermLevel, PermissionManager
 from .storage import FavourDBManager, FavourRecord
 from .config_manager import PluginConfigManager, DEFAULT_CONFIG
+from .session_sync import (
+    is_duplicate_pair,
+    normalize_sync_pairs,
+    resolve_pattern_to_sessions,
+    resolve_seed_sources,
+    resolve_sync_targets,
+    validate_sync_pair,
+)
 
 PLUGIN_NAME = "astrbot_plugin_Favour_Ultra"
 
@@ -166,15 +174,22 @@ class FavourManagerTool(Star):
         self.backup_interval_hours = backup_conf.get("interval_hours") or 3
         self.backup_retention_hours = backup_conf.get("retention_hours") or 24
 
-        # 会话完全同步配置（成对 UMO 双向同步）
+        # 会话同步配置（支持精确/通配符/正则、单向/双向、UID 过滤、同步范围）
         sync_conf = self.config.get("session_sync", {})
-        self.session_sync_pairs = sync_conf.get("pairs") or []
+        self.session_sync_pairs = normalize_sync_pairs(sync_conf.get("pairs") or [])
         self._sync_propagating = False  # 防止同步递归
         
         # 查询权限配置
         query_perm = self.config.get("query_permission", {})
         self.query_group_normal = query_perm.get("group_normal_user", True)
         self.query_private_normal = query_perm.get("private_normal_user", True)
+        self.query_allow_others = query_perm.get("allow_query_others", False)
+        self.query_allow_current_list = query_perm.get("allow_query_current_list", False)
+
+        # 按人格独立配置（好感分级 & 判定规则）
+        po_conf = self.config.get("persona_overrides", {}) or {}
+        self.persona_overrides_enabled = bool(po_conf.get("enabled", False))
+        self.persona_override_profiles = dict(po_conf.get("profiles") or {})
         
         # 黑名单（被自动拉黑的用户 session 组合）
         self.auto_blacklisted: Set[str] = set()
@@ -453,6 +468,26 @@ class FavourManagerTool(Star):
             except Exception as e:
                 logger.error(f"衰减调度器出错: {e}\n{traceback.format_exc()}")
                 await asyncio.sleep(600)  # 出错后等10分钟再试
+
+    def _resolve_platform_inst(self, platform: str, meta_name: str = ""):
+        """按平台实例 ID 精确匹配适配器实例；仅当未命中 ID 时才按类型名兜底并告警。"""
+        pm = getattr(getattr(self, "context", None), "platform_manager", None)
+        insts = getattr(pm, "platform_insts", None) or []
+        fallback_inst = None
+        for _p in insts:
+            _pmeta = _p.meta()
+            if platform and getattr(_pmeta, "id", None) == platform:
+                return _p
+            if fallback_inst is None and meta_name and getattr(_pmeta, "name", None) == meta_name:
+                fallback_inst = _p
+        if fallback_inst is not None:
+            fb_meta = fallback_inst.meta()
+            logger.warning(
+                f"[搭话调度器] 未找到 id={platform!r} 的适配器实例，兜底回退到同类型实例 "
+                f"id={getattr(fb_meta, 'id', '')!r} (name={meta_name!r})，多实例环境下可能串号"
+            )
+            return fallback_inst
+        return None
 
     async def _active_chat_scheduler(self) -> None:
         """主动搭话调度器：按配置的间隔，在允许时间段内按概率向用户主动搭话。
@@ -735,8 +770,19 @@ class FavourManagerTool(Star):
                                 #################
                                 platform = session_id.split(":")[0] if ":" in session_id else session_id
                                 platform_info = self._platform_cache.get(platform, {})
+                                # 校验缓存中 platform_meta.id 与目标 platform 实例一致（防止多实例环境下误用其他实例缓存）
+                                cached_meta = platform_info.get("platform_meta") if platform_info else None
+                                if cached_meta is not None:
+                                    cached_id = getattr(cached_meta, "id", None)
+                                    if cached_id and cached_id != platform:
+                                        platform_info = {}
                                 
-                                if not last_event and not platform_info:
+                                # 即使无事件缓存，只要 platform_manager 中存在 id 精确匹配的实例，仍允许构造合成事件
+                                has_exact_inst = any(
+                                    getattr(_p.meta(), "id", None) == platform
+                                    for _p in (getattr(getattr(self, "context", None), "platform_manager", None) and self.context.platform_manager.platform_insts or [])
+                                )
+                                if not last_event and not platform_info and not has_exact_inst:
                                     logger.debug(f"[搭话调度器] 会话 {session_id} 无事件引用且无平台缓存，跳过。")
                                     continue
                                 #################
@@ -784,6 +830,19 @@ class FavourManagerTool(Star):
                                 # 优先用会话事件，其次用平台缓存推断
                                 #################
                                 if last_event:
+                                    last_meta = getattr(last_event, "platform_meta", None)
+                                    last_meta_id = getattr(last_meta, "id", None) if last_meta else None
+                                    if last_meta is not None and last_meta_id and last_meta_id != platform:
+                                        logger.warning(
+                                            f"[搭话调度器] 缓存事件 platform_meta.id={last_meta_id!r} 与目标实例 {platform!r} 不一致，改用目标实例元数据"
+                                        )
+                                        last_event_matched = False
+                                    else:
+                                        last_event_matched = True
+                                else:
+                                    last_event_matched = False
+
+                                if last_event_matched:
                                     synth_msg.type = last_event.message_obj.type if hasattr(last_event.message_obj, 'type') else MessageType.FRIEND_MESSAGE
                                     synth_msg.self_id = getattr(last_event.message_obj, 'self_id', '')
                                     last_group_id = getattr(last_event.message_obj, 'group_id', '')
@@ -816,14 +875,15 @@ class FavourManagerTool(Star):
                                 # 基类的 send() 仅记录 trace/metric，不会真正发送消息到协议端；
                                 # AiocqhttpMessageEvent.send() 才持有 bot 引用并调用 send_private_msg/send_group_msg。
                                 meta_name = getattr(_platform_meta, "name", "") if _platform_meta else ""
-                                platform_inst = None
-                                for _p in self.context.platform_manager.platform_insts:
-                                    _pmeta = _p.meta()
-                                    if _pmeta.name == meta_name or _pmeta.id == platform:
-                                        platform_inst = _p
-                                        break
+                                platform_inst = self._resolve_platform_inst(platform, meta_name)
                                 if platform_inst is not None:
                                     synth_event = platform_inst.create_event(synth_msg)
+                                    # 若缺失 _platform_meta 或与实例 metadata 不一致，同步为匹配实例的 metadata
+                                    inst_meta = platform_inst.meta()
+                                    if _platform_meta is None or getattr(_platform_meta, "id", None) != getattr(inst_meta, "id", None):
+                                        _platform_meta = inst_meta
+                                        synth_event.platform_meta = inst_meta
+                                    meta_name = getattr(_platform_meta, "name", "") or meta_name
                                 else:
                                     # 兜底：找不到平台实例时退化为基类（此路径消息仍可能无法送达，记录警告）
                                     logger.warning(f"[搭话调度器] 未找到平台 {platform!r}({meta_name!r}) 的适配器实例，合成事件退化为基类，消息可能无法送达协议端")
@@ -1247,6 +1307,12 @@ class FavourManagerTool(Star):
             ["GET", "POST"],
             "会话完全同步对管理"
         )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/personas",
+            self._api_personas,
+            ["GET"],
+            "获取 AstrBot 人格列表（供按人格独立配置使用）"
+        )
 
     def _get_plugin_version(self) -> str:
         """从 metadata.yaml 读取插件真实版本号。"""
@@ -1259,7 +1325,7 @@ class FavourManagerTool(Star):
                     return m.group(1).strip()
         except Exception as e:
             logger.debug(f"读取插件版本号失败: {e}")
-        return "v4.5.0"
+        return "v4.6.0"
 
     def _web_json(self, data: Any, status_code: int = 200):
         """统一构建 Web API JSON 响应（优先使用 astrbot.api.web.json_response，兼容旧版 Quart）。"""
@@ -1307,7 +1373,8 @@ class FavourManagerTool(Star):
             logger.debug(f"[配置保存] 收到 WebUI 配置保存请求，共 {len(data)} 个顶级字段。")
             success = self.config_mgr.update_from_webui(data)
             if not success:
-                return self._web_json({"success": False, "error": "配置验证失败（分级至少3个，第8个起desc必填）"}, 400)
+                err_msg = getattr(self.config_mgr, "last_validation_error", "") or "配置验证失败（分级至少3个，第8个起desc必填）"
+                return self._web_json({"success": False, "error": err_msg}, 400)
 
             # 运行时更新：重新读取配置到 self 属性
             self._reload_config_from_manager()
@@ -1472,35 +1539,91 @@ class FavourManagerTool(Star):
         """规范化 UMO（去空白）。支持 webchat / 各平台适配器会话 ID。"""
         return (umo or "").strip()
 
-    def _get_sync_partners(self, session_id: str, user_id: Optional[str] = None) -> List[str]:
-        """返回与 session_id 完全同步的配对 UMO 列表（双向）。"""
-        sid = self._normalize_umo(session_id)
-        if not sid:
+    async def _collect_known_session_ids(self) -> List[str]:
+        """收集当前已知的全部会话 ID（数据库 + 运行时事件缓存 + 已知适配器平台）。"""
+        known: Set[str] = set()
+        try:
+            sessions = await self.db_manager.list_sessions()
+            for s in sessions or []:
+                sid = self._normalize_umo(s.get("session_id", ""))
+                if sid:
+                    known.add(sid)
+        except Exception:
+            pass
+        for sid in list(getattr(self, "_last_events", {}).keys()):
+            ns = self._normalize_umo(sid)
+            if ns:
+                known.add(ns)
+        for plat in (self._get_known_platform_ids() or set()):
+            np = self._normalize_umo(plat)
+            if np:
+                known.add(np)
+        return sorted(known)
+
+    async def _get_sync_targets(
+        self, session_id: str, user_id: Optional[str] = None
+    ) -> List[Tuple[str, Dict[str, Any]]]:
+        """返回与 session_id 匹配的同步目标 `(target_session_id, rule)` 列表。"""
+        if not self.session_sync_pairs or not session_id:
             return []
-        # 兼容：若 sid 为 'platform:user_id' 平台全局格式，同时匹配配置为纯 'platform' 的同步对
-        sid_candidates = {sid}
-        if self._is_shared_session(sid) and ":" in sid:
-            sid_candidates.add(sid.split(":", 1)[0])
-        partners: List[str] = []
-        for pair in (self.session_sync_pairs or []):
-            if not pair or not pair.get("enabled", True):
-                continue
-            a = self._normalize_umo(pair.get("a", ""))
-            b = self._normalize_umo(pair.get("b", ""))
-            if not a or not b or a == b:
-                continue
-            target = None
-            if a in sid_candidates:
-                target = b
-            elif b in sid_candidates:
-                target = a
-            if target:
-                # 若配对目标为纯平台名（如 'aiocqhttp'）且已知 user_id，转换为 'aiocqhttp:{user_id}'
-                if user_id and self._is_shared_session(target) and target != "global" and ":" not in target:
-                    target = f"{target}:{user_id}"
-                if target not in partners and target != sid:
-                    partners.append(target)
-        return partners
+        known_sessions: List[str] = []
+        # 仅当存在非 exact 规则时才查询数据库会话列表，避免常规 exact 写入的额外查询
+        if any(p.get("match_mode", "exact") != "exact" for p in self.session_sync_pairs if p.get("enabled", True)):
+            known_sessions = await self._collect_known_session_ids()
+        return resolve_sync_targets(
+            self.session_sync_pairs,
+            session_id,
+            user_id=user_id,
+            known_sessions=known_sessions,
+        )
+
+    def _get_sync_partners(self, session_id: str, user_id: Optional[str] = None) -> List[str]:
+        """兼容方法：返回与 session_id 同步的精确配对 UMO 列表。"""
+        targets = resolve_sync_targets(
+            self.session_sync_pairs or [],
+            session_id,
+            user_id=user_id,
+            known_sessions=list(getattr(self, "_last_events", {}).keys()),
+        )
+        return [t for t, _ in targets]
+
+    async def _resolve_seed_record_for_session(
+        self, user_id: str, session_id: Optional[str]
+    ) -> Optional[FavourRecord]:
+        """当目标会话尚无某用户记录（即将插入/初始化）时，检查是否存在 `sync_scope == existing_or_insert`
+        的入向同步规则，若有则从源会话中拉取最新的记录作为初始值。
+        """
+        if not session_id or not user_id or not self.session_sync_pairs:
+            return None
+        has_seed_rule = any(
+            p.get("enabled", True) and p.get("sync_scope") == "existing_or_insert"
+            for p in self.session_sync_pairs
+        )
+        if not has_seed_rule:
+            return None
+        known_sessions = await self._collect_known_session_ids()
+        src_sids = resolve_seed_sources(
+            self.session_sync_pairs,
+            session_id,
+            user_id=user_id,
+            known_sessions=known_sessions,
+        )
+        best: Optional[FavourRecord] = None
+        for src_sid in src_sids:
+            try:
+                rec = await self.db_manager.get_favour(user_id, src_sid)
+                if not rec:
+                    continue
+                if best is None:
+                    best = rec
+                else:
+                    best_ts = best.updated_at or best.last_interaction or datetime.min
+                    cur_ts = rec.updated_at or rec.last_interaction or datetime.min
+                    if cur_ts >= best_ts:
+                        best = rec
+            except Exception as e:
+                logger.debug(f"[会话同步] 懒拉取源 {src_sid} 失败: {e}")
+        return best
 
     async def _write_favour(
         self,
@@ -1512,7 +1635,7 @@ class FavourManagerTool(Star):
         touch_interaction: bool = True,
         propagate: bool = True,
     ) -> bool:
-        """写入好感度并按需双向同步到配对会话。"""
+        """写入好感度并按同步规则向目标会话传播。"""
         ok = await self.db_manager.update_favour(
             user_id, session_id, favour=favour, relationship=relationship,
             is_unique=is_unique, touch_interaction=touch_interaction,
@@ -1534,37 +1657,48 @@ class FavourManagerTool(Star):
         touch_interaction: bool = True,
         delete: bool = False,
     ) -> None:
-        """将变更同步到配对会话（不递归）。"""
+        """将变更按同步规则传播到配对会话（支持单向/双向、UID 过滤、通配符/正则、同步范围控制；防递归）。"""
         if self._sync_propagating or not session_id:
             return
-        partners = self._get_sync_partners(session_id, user_id=user_id)
-        if not partners:
+        targets = await self._get_sync_targets(session_id, user_id=user_id)
+        if not targets:
             return
         self._sync_propagating = True
         try:
-            for partner in partners:
+            src_snapshot = None if delete else await self.db_manager.get_favour(user_id, session_id)
+            for partner, rule in targets:
                 try:
+                    scope = rule.get("sync_scope", "all")
                     if delete:
+                        if scope in ("existing_only", "existing_or_insert"):
+                            existing_tgt = await self.db_manager.get_favour(user_id, partner)
+                            if not existing_tgt:
+                                continue
                         await self.db_manager.delete_favour(user_id, partner)
                         logger.debug(f"[会话同步] 删除 {user_id} @ {session_id} → {partner}")
                     else:
-                        # 若调用方只改了部分字段，从源会话读完整快照再写入目标
-                        src = await self.db_manager.get_favour(user_id, session_id)
-                        if src:
+                        if scope in ("existing_only", "existing_or_insert"):
+                            existing_tgt = await self.db_manager.get_favour(user_id, partner)
+                            if not existing_tgt:
+                                logger.debug(
+                                    f"[会话同步] 跳过 {user_id} @ {session_id} → {partner}（目标尚无该用户，scope={scope}）"
+                                )
+                                continue
+                        if src_snapshot:
                             await self.db_manager.update_favour(
                                 user_id, partner,
-                                favour=src.favour if favour is None else favour,
-                                relationship=src.relationship if relationship is None else relationship,
-                                is_unique=src.is_unique if is_unique is None else is_unique,
+                                favour=src_snapshot.favour if favour is None else favour,
+                                relationship=src_snapshot.relationship if relationship is None else relationship,
+                                is_unique=src_snapshot.is_unique if is_unique is None else is_unique,
                                 touch_interaction=touch_interaction,
                             )
                             # 同步用户名
-                            if src.username:
+                            if src_snapshot.username:
                                 tgt = await self.db_manager.get_favour(user_id, partner)
                                 if tgt and tgt.id:
                                     await self.db_manager.update_record(
-                                        tgt.id, username=src.username,
-                                        last_interaction=src.last_interaction,
+                                        tgt.id, username=src_snapshot.username,
+                                        last_interaction=src_snapshot.last_interaction,
                                     )
                         else:
                             await self.db_manager.update_favour(
@@ -1572,7 +1706,7 @@ class FavourManagerTool(Star):
                                 relationship=relationship, is_unique=is_unique,
                                 touch_interaction=touch_interaction,
                             )
-                        logger.debug(f"[会话同步] 写入 {user_id} @ {session_id} → {partner}")
+                        logger.debug(f"[会话同步] 写入 {user_id} @ {session_id} → {partner} (scope={scope})")
                 except Exception as e:
                     logger.warning(f"[会话同步] 同步到 {partner} 失败: {e}")
         finally:
@@ -1580,18 +1714,7 @@ class FavourManagerTool(Star):
 
     def _save_session_sync_pairs(self, pairs: List[Dict]) -> bool:
         """校验并持久化同步对到配置。"""
-        cleaned = []
-        for p in pairs or []:
-            a = self._normalize_umo(p.get("a", ""))
-            b = self._normalize_umo(p.get("b", ""))
-            if not a or not b or a == b:
-                continue
-            cleaned.append({
-                "a": a,
-                "b": b,
-                "enabled": bool(p.get("enabled", True)),
-                "note": str(p.get("note", "") or ""),
-            })
+        cleaned = normalize_sync_pairs(pairs or [])
         cfg = self.config_mgr.config
         if "session_sync" not in cfg:
             cfg["session_sync"] = {}
@@ -1671,17 +1794,53 @@ class FavourManagerTool(Star):
             logger.error(f"会话操作失败: {e}\n{traceback.format_exc()}")
             return self._web_json({"success": False, "error": str(e)}, 500)
 
+    async def _api_personas(self):
+        """GET /personas → 返回 AstrBot 中配置的所有人格列表。"""
+        try:
+            personas_out: List[Dict[str, Any]] = []
+            seen: Set[str] = set()
+            persona_mgr = getattr(self.context, "persona_manager", None)
+            if persona_mgr is not None:
+                raw_list = []
+                if hasattr(persona_mgr, "get_all_personas"):
+                    maybe = persona_mgr.get_all_personas()
+                    raw_list = await maybe if asyncio.iscoroutine(maybe) else maybe
+                elif hasattr(persona_mgr, "personas"):
+                    raw_list = getattr(persona_mgr, "personas", []) or []
+
+                for p in (raw_list or []):
+                    if isinstance(p, dict):
+                        pid = str(p.get("persona_id") or p.get("name") or "").strip()
+                        prompt = str(p.get("system_prompt") or p.get("prompt") or "")
+                    else:
+                        pid = str(getattr(p, "persona_id", "") or getattr(p, "name", "") or "").strip()
+                        prompt = str(getattr(p, "system_prompt", "") or getattr(p, "prompt", "") or "")
+                    if not pid or pid in seen:
+                        continue
+                    seen.add(pid)
+                    preview = prompt.strip().replace("\r", " ").replace("\n", " ")
+                    if len(preview) > 90:
+                        preview = preview[:90] + "…"
+                    personas_out.append({
+                        "persona_id": pid,
+                        "prompt_preview": preview,
+                    })
+
+            return self._web_json({"personas": personas_out})
+        except Exception as e:
+            logger.error(f"获取人格列表失败: {e}\n{traceback.format_exc()}")
+            return self._web_json({"personas": [], "error": str(e)}, 500)
+
     async def _api_session_sync(self):
-        """GET/POST /session_sync → 完全同步对管理。"""
+        """GET/POST /session_sync → 会话同步规则管理（支持通配符/正则、单向/双向、UID过滤、同步范围）。"""
         try:
             if self._web_request_method() == "GET":
                 return self._web_json({
                     "pairs": self.session_sync_pairs or [],
                     "hint": (
-                        "UMO 格式: platform:MessageType:target_id\n"
-                        "示例 QQ群: aiocqhttp:GroupMessage:123456789\n"
-                        "示例 WebChat: webchat:FriendMessage:<session_id>\n"
-                        "可从 /api/v1/chat 对话会话或插件日志中的 session_id 获取。"
+                        "UMO 格式: platform:MessageType:target_id（全局共享池可填纯平台名如 aiocqhttp）\n"
+                        "通配符示例: aiocqhttp:GroupMessage:123456_*\n"
+                        "正则示例: ^aiocqhttp:GroupMessage:123456_[0-9]+$"
                     ),
                 })
 
@@ -1695,25 +1854,37 @@ class FavourManagerTool(Star):
                 pairs = data.get("pairs", [])
                 if not isinstance(pairs, list):
                     return self._web_json({"success": False, "error": "pairs 必须是数组"}, 400)
-                self._save_session_sync_pairs(pairs)
+                validated = []
+                for idx, item in enumerate(pairs):
+                    ok, err, norm = validate_sync_pair(item)
+                    if not ok or norm is None:
+                        return self._web_json({"success": False, "error": f"第 {idx+1} 条规则无效: {err}"}, 400)
+                    validated.append(norm)
+                self._save_session_sync_pairs(validated)
                 return self._web_json({"success": True, "pairs": self.session_sync_pairs})
 
             if action == "add":
-                a = self._normalize_umo(data.get("a", ""))
-                b = self._normalize_umo(data.get("b", ""))
-                if not a or not b or a == b:
-                    return self._web_json({"success": False, "error": "需要两个不同的 UMO（a/b）"}, 400)
+                ok, err, norm = validate_sync_pair(data)
+                if not ok or norm is None:
+                    return self._web_json({"success": False, "error": err}, 400)
                 pairs = list(self.session_sync_pairs or [])
-                # 去重（无向）
-                for p in pairs:
-                    pa, pb = self._normalize_umo(p.get("a", "")), self._normalize_umo(p.get("b", ""))
-                    if {pa, pb} == {a, b}:
-                        return self._web_json({"success": False, "error": "该同步对已存在"}, 400)
-                pairs.append({
-                    "a": a, "b": b,
-                    "enabled": bool(data.get("enabled", True)),
-                    "note": str(data.get("note", "") or ""),
-                })
+                if is_duplicate_pair(pairs, norm):
+                    return self._web_json({"success": False, "error": "该同步规则已存在"}, 400)
+                pairs.append(norm)
+                self._save_session_sync_pairs(pairs)
+                return self._web_json({"success": True, "pairs": self.session_sync_pairs})
+
+            if action == "update":
+                idx = data.get("index")
+                pairs = list(self.session_sync_pairs or [])
+                if idx is None or not isinstance(idx, int) or idx < 0 or idx >= len(pairs):
+                    return self._web_json({"success": False, "error": "无效 index"}, 400)
+                ok, err, norm = validate_sync_pair(data)
+                if not ok or norm is None:
+                    return self._web_json({"success": False, "error": err}, 400)
+                if is_duplicate_pair(pairs, norm, skip_index=idx):
+                    return self._web_json({"success": False, "error": "修改后的同步规则与现有规则重复"}, 400)
+                pairs[idx] = norm
                 self._save_session_sync_pairs(pairs)
                 return self._web_json({"success": True, "pairs": self.session_sync_pairs})
 
@@ -1736,21 +1907,60 @@ class FavourManagerTool(Star):
                 return self._web_json({"success": True, "pairs": self.session_sync_pairs})
 
             if action == "sync_now":
-                # 立即将 a 的全量数据 merge 到 b，再将 b merge 到 a（取各自最新？）
-                # 简化：以 a 为源覆盖 b，再可选 reverse
-                a = self._normalize_umo(data.get("a", ""))
-                b = self._normalize_umo(data.get("b", ""))
-                direction = data.get("direction", "a_to_b")  # a_to_b | b_to_a | both
-                if not a or not b:
-                    return self._web_json({"success": False, "error": "缺少 a/b UMO"}, 400)
+                idx = data.get("index")
+                rule = None
+                if isinstance(idx, int) and 0 <= idx < len(self.session_sync_pairs or []):
+                    rule = self.session_sync_pairs[idx]
+                else:
+                    ok, err, norm = validate_sync_pair({
+                        "a": data.get("a", ""),
+                        "b": data.get("b", ""),
+                        "match_mode": data.get("match_mode", "exact"),
+                        "direction": data.get("direction", "a_to_b"),
+                        "sync_scope": data.get("sync_scope", "all"),
+                        "uid_filter": data.get("uid_filter", []),
+                    })
+                    if not ok or norm is None:
+                        return self._web_json({"success": False, "error": err}, 400)
+                    rule = norm
+
+                direction = data.get("direction") or rule.get("direction") or "a_to_b"
+                match_mode = rule.get("match_mode", "exact")
+                uid_filter = rule.get("uid_filter") or []
+                sync_scope = rule.get("sync_scope", "all")
+                only_existing = sync_scope in ("existing_only", "existing_or_insert")
+                known_sessions = await self._collect_known_session_ids()
+
+                async def _exec_one_dir(src_pat: str, tgt_pat: str, label: str):
+                    src_sids = resolve_pattern_to_sessions(src_pat, match_mode, known_sessions)
+                    tgt_sids = resolve_pattern_to_sessions(tgt_pat, match_mode, known_sessions)
+                    if not src_sids:
+                        return [{"dir": label, "success": False, "message": f"未匹配到源会话: {src_pat}", "count": 0}]
+                    if not tgt_sids:
+                        return [{"dir": label, "success": False, "message": f"未匹配到目标会话: {tgt_pat}", "count": 0}]
+                    dir_results = []
+                    for tgt_sid in tgt_sids:
+                        ok, msg, cnt = await self.db_manager.copy_session(
+                            src_pat,
+                            tgt_sid,
+                            mode="merge",
+                            uid_filter=uid_filter or None,
+                            only_existing=only_existing,
+                            source_sids=src_sids,
+                        )
+                        dir_results.append({"dir": label, "target": tgt_sid, "success": ok, "message": msg, "count": cnt})
+                    return dir_results
+
                 results = []
                 if direction in ("a_to_b", "both"):
-                    ok, msg, cnt = await self.db_manager.copy_session(a, b, mode="merge")
-                    results.append({"dir": "a→b", "success": ok, "message": msg, "count": cnt})
+                    results.extend(await _exec_one_dir(rule["a"], rule["b"], "a→b"))
                 if direction in ("b_to_a", "both"):
-                    ok, msg, cnt = await self.db_manager.copy_session(b, a, mode="merge")
-                    results.append({"dir": "b→a", "success": ok, "message": msg, "count": cnt})
-                return self._web_json({"success": all(r["success"] for r in results) if results else False, "results": results})
+                    results.extend(await _exec_one_dir(rule["b"], rule["a"], "b→a"))
+                return self._web_json({
+                    "success": any(r["success"] for r in results) if results else False,
+                    "all_success": all(r["success"] for r in results) if results else False,
+                    "results": results,
+                })
 
             return self._web_json({"success": False, "error": f"未知操作: {action}"}, 400)
         except Exception as e:
@@ -1820,6 +2030,12 @@ class FavourManagerTool(Star):
         qp = cfg.get("query_permission", {})
         self.query_group_normal = qp.get("group_normal_user", True)
         self.query_private_normal = qp.get("private_normal_user", True)
+        self.query_allow_others = qp.get("allow_query_others", False)
+        self.query_allow_current_list = qp.get("allow_query_current_list", False)
+
+        po = cfg.get("persona_overrides", {}) or {}
+        self.persona_overrides_enabled = bool(po.get("enabled", False))
+        self.persona_override_profiles = dict(po.get("profiles") or {})
 
         backup_conf = cfg.get("backup", {})
         self.backup_enabled = backup_conf.get("enabled", True)
@@ -1827,7 +2043,7 @@ class FavourManagerTool(Star):
         self.backup_retention_hours = backup_conf.get("retention_hours") or 24
 
         sync_conf = cfg.get("session_sync", {})
-        self.session_sync_pairs = sync_conf.get("pairs") or []
+        self.session_sync_pairs = normalize_sync_pairs(sync_conf.get("pairs") or [])
 
         self._validate_config()
         
@@ -2057,11 +2273,14 @@ class FavourManagerTool(Star):
                     mentioned.append((uid, hint_name))
         return mentioned
 
-    def _get_level_name(self, favour_value: int) -> str:
+    def _get_level_name(
+        self, favour_value: int, favour_levels: Optional[List[Dict]] = None
+    ) -> str:
         """根据好感度数值返回匹配的等级名称（供提及用户上下文展示）。"""
-        if not self.favour_levels:
+        levels = self.favour_levels if favour_levels is None else favour_levels
+        if not levels:
             return ""
-        for lv in self.favour_levels:
+        for lv in levels:
             min_val = lv.get("min", -999)
             max_val = lv.get("max", 999)
             if min_val <= favour_value <= max_val:
@@ -2069,7 +2288,7 @@ class FavourManagerTool(Star):
         # 未精确命中时取距离最近的等级名
         nearest_name = ""
         nearest_dist = None
-        for lv in self.favour_levels:
+        for lv in levels:
             min_val = lv.get("min", -999)
             max_val = lv.get("max", 999)
             dist = (favour_value - max_val) if favour_value > max_val else (min_val - favour_value)
@@ -2078,7 +2297,12 @@ class FavourManagerTool(Star):
                 nearest_name = str(lv.get("name", "") or "")
         return nearest_name
 
-    async def _build_mentioned_users_context(self, event: AstrMessageEvent, sender_uid: str) -> str:
+    async def _build_mentioned_users_context(
+        self,
+        event: AstrMessageEvent,
+        sender_uid: str,
+        favour_levels: Optional[List[Dict]] = None,
+    ) -> str:
         """构建消息中被提及（@）用户的好感度与关系上下文文本。"""
         mentioned = self._extract_mentioned_users(event, sender_uid)
         if not mentioned:
@@ -2103,7 +2327,7 @@ class FavourManagerTool(Star):
                 m_name = await self._get_user_display_name(event, m_uid)
             m_name = m_name or m_uid
 
-            lv_name = self._get_level_name(m_fav)
+            lv_name = self._get_level_name(m_fav, favour_levels=favour_levels)
             lv_part = f" | 等级:{lv_name}" if lv_name else ""
             rows.append(
                 f"用户:{m_name} | UID:{m_uid} | 好感:{m_fav}/{self.max_favour_value}{lv_part} | 该用户是你的{m_rel}"
@@ -2236,7 +2460,18 @@ class FavourManagerTool(Star):
 
     async def _get_initial_favour(self, event: AstrMessageEvent, target_uid: Optional[str] = None) -> int:
         user_id = str(target_uid) if target_uid else str(event.get_sender_id())
-        
+
+        # 若配置了 sync_scope == "existing_or_insert" 的入向同步规则，目标会话即将插入时优先从源拉取
+        resolver = getattr(self, "_resolve_seed_record_for_session", None)
+        if callable(resolver):
+            try:
+                target_sid = self._get_session_id(event, target_uid=user_id)
+                seed_rec = await resolver(user_id, target_sid)
+                if seed_rec is not None:
+                    return max(self.min_favour_value, min(self.max_favour_value, seed_rec.favour))
+            except Exception as e:
+                logger.debug(f"[初始好感度] 同步源懒拉取异常: {e}")
+
         # 无论全局/独立模式，都尝试从已有共享记录继承好感度
         # 先查平台全局记录（如 "aiocqhttp:123456" 或旧版 "aiocqhttp"）
         origin = getattr(event, "unified_msg_origin", None) or ""
@@ -2320,19 +2555,104 @@ class FavourManagerTool(Star):
                 logger.error(f"生成图片失败 (Page {page_info}): {e}")
                 await event.send(event.plain_result(f"生成图片失败，请检查日志。"))
 
-    def _build_mode_instruction(self) -> str:
+    async def _resolve_active_persona_id(self, event: AstrMessageEvent) -> Optional[str]:
+        """解析当前会话实际生效的 AstrBot 人格 ID。
+
+        优先级：
+        1. 当前对话（conversation_manager）显式绑定的 persona_id（支持 /persona 切换）；
+        2. 当前 UMO 对应的默认人格（persona_manager.get_default_persona_v3(umo=...)）。
+        """
+        umo = getattr(event, "unified_msg_origin", None) or ""
+        # 1. 尝试从对话管理器读取当前对话绑定的 persona_id
+        try:
+            conv_mgr = getattr(self.context, "conversation_manager", None)
+            if conv_mgr is not None and umo:
+                cid = None
+                if hasattr(conv_mgr, "get_curr_conversation_id"):
+                    maybe_cid = conv_mgr.get_curr_conversation_id(umo)
+                    cid = await maybe_cid if asyncio.iscoroutine(maybe_cid) else maybe_cid
+                if cid and hasattr(conv_mgr, "get_conversation"):
+                    maybe_conv = conv_mgr.get_conversation(umo, cid)
+                    conv = await maybe_conv if asyncio.iscoroutine(maybe_conv) else maybe_conv
+                    if conv is not None:
+                        pid = getattr(conv, "persona_id", None) if not isinstance(conv, dict) else conv.get("persona_id")
+                        pid_str = str(pid or "").strip()
+                        if pid_str and pid_str != "[%NONE]":
+                            return pid_str
+        except Exception as e:
+            logger.debug(f"[人格解析] 从 conversation_manager 读取 persona_id 失败: {e}")
+
+        # 2. 回退到 persona_manager 默认人格
+        try:
+            persona_mgr = getattr(self.context, "persona_manager", None)
+            if persona_mgr is not None and hasattr(persona_mgr, "get_default_persona_v3"):
+                maybe_p = persona_mgr.get_default_persona_v3(umo=umo or None)
+                persona = await maybe_p if asyncio.iscoroutine(maybe_p) else maybe_p
+                if isinstance(persona, dict):
+                    pid = str(persona.get("name") or persona.get("persona_id") or "").strip()
+                    if pid and pid != "[%NONE]":
+                        return pid
+                elif persona is not None:
+                    pid = str(getattr(persona, "persona_id", "") or getattr(persona, "name", "") or "").strip()
+                    if pid and pid != "[%NONE]":
+                        return pid
+        except Exception as e:
+            logger.debug(f"[人格解析] 从 persona_manager 读取默认人格失败: {e}")
+
+        return None
+
+    def _get_effective_persona_rules(
+        self, persona_id: Optional[str]
+    ) -> Tuple[str, str, List[Dict]]:
+        """根据当前人格 ID 返回生效的 (favour_mode, favour_mode_custom_prompt, favour_levels)。
+
+        未开启按人格配置、或该人格未配置对应覆写项时，回退至全局默认配置。
+        """
+        eff_mode = self.favour_mode
+        eff_custom_prompt = self.favour_mode_custom_prompt
+        eff_levels = self.favour_levels
+
+        if not getattr(self, "persona_overrides_enabled", False) or not persona_id:
+            return eff_mode, eff_custom_prompt, eff_levels
+
+        profiles = getattr(self, "persona_override_profiles", None) or {}
+        profile = profiles.get(persona_id)
+        if not isinstance(profile, dict):
+            return eff_mode, eff_custom_prompt, eff_levels
+
+        if profile.get("use_custom_mode"):
+            mode = str(profile.get("favour_mode") or "").strip().lower()
+            if mode in ("galgame", "realistic", "custom"):
+                eff_mode = mode
+            eff_custom_prompt = str(profile.get("favour_mode_custom_prompt") or "")
+
+        if profile.get("use_custom_levels"):
+            p_levels = profile.get("favour_levels")
+            if isinstance(p_levels, list) and len(p_levels) >= 3:
+                eff_levels = p_levels
+
+        return eff_mode, eff_custom_prompt, eff_levels
+
+    def _build_mode_instruction(
+        self,
+        favour_mode: Optional[str] = None,
+        custom_prompt: Optional[str] = None,
+    ) -> str:
         """根据 favour_mode 构建好感度判定模式指令（注入 system_prompt 的静态部分）。
 
         - galgame / realistic：使用内置判定规则；
         - custom：使用用户自定义的判定提示词（favour_mode_custom_prompt），为空时退回 galgame 规则。
         """
-        if self.favour_mode == "custom":
-            custom_prompt = (self.favour_mode_custom_prompt or "").strip()
-            if custom_prompt:
+        mode = self.favour_mode if favour_mode is None else favour_mode
+        c_prompt = self.favour_mode_custom_prompt if custom_prompt is None else custom_prompt
+
+        if mode == "custom":
+            cp = (c_prompt or "").strip()
+            if cp:
                 return "模式：CUSTOM（判定规则见后文 <ScoringModeOverride>）"
             logger.warning("好感度判定模式为自定义，但自定义判定提示词为空，已回退为 Galgame 规则。")
 
-        if self.favour_mode == "realistic":
+        if mode == "realistic":
             return (
                 "模式：REALISTIC（低正向、高负向敏感度）\n"
                 "判定规则：\n"
@@ -2354,14 +2674,20 @@ class FavourManagerTool(Star):
             "原则：偏向正向数值产出，忽略轻微负面特征。"
         )
 
-    def _build_custom_mode_override(self) -> str:
+    def _build_custom_mode_override(
+        self,
+        favour_mode: Optional[str] = None,
+        custom_prompt: Optional[str] = None,
+    ) -> str:
         """custom 模式追加的独立段落：不改动内置模式段落，避免破坏 system_prompt 缓存前缀。"""
-        if self.favour_mode != "custom":
+        mode = self.favour_mode if favour_mode is None else favour_mode
+        c_prompt = self.favour_mode_custom_prompt if custom_prompt is None else custom_prompt
+        if mode != "custom":
             return ""
-        custom_prompt = (self.favour_mode_custom_prompt or "").strip()
-        if not custom_prompt:
+        cp = (c_prompt or "").strip()
+        if not cp:
             return ""
-        return f"\n\n<ScoringModeOverride>\n{custom_prompt}\n</ScoringModeOverride>"
+        return f"\n\n<ScoringModeOverride>\n{cp}\n</ScoringModeOverride>"
 
     def _build_dynamic_prompt(
         self,
@@ -2409,21 +2735,27 @@ class FavourManagerTool(Star):
             rendered = rendered.replace("{" + key + "}", str(val))
         return rendered
 
-    def _build_favour_levels_prompt(self, current_favour: Optional[int] = None) -> str:
+    def _build_favour_levels_prompt(
+        self,
+        current_favour: Optional[int] = None,
+        favour_levels: Optional[List[Dict]] = None,
+    ) -> str:
         """根据 favour_levels 配置构建好感度分级规则文本。
         
         Args:
             current_favour: 当前用户好感度数值。若传入，则只返回当前匹配的等级描述（推荐，防止低参数模型混淆）；
                            若为 None，则返回全部等级（兼容旧行为）。
+            favour_levels: 可选，指定当前生效的分级列表（按人格覆写时传入）；默认使用全局 self.favour_levels。
         """
-        if not self.favour_levels:
+        levels = self.favour_levels if favour_levels is None else favour_levels
+        if not levels:
             return ""  # favour_rule_prompt 已过时，返回空字符串
             #################
         
         # --- 只注入当前等级的优化路径 ---
         if current_favour is not None:
             matched = None
-            for lv in self.favour_levels:
+            for lv in levels:
                 min_val = lv.get("min", -999)
                 max_val = lv.get("max", 999)
                 if min_val <= current_favour <= max_val:
@@ -2446,11 +2778,11 @@ class FavourManagerTool(Star):
                 return line
             else:
                 # === 兜底逻辑：未匹配任何等级区间，寻找最接近的等级 ===
-                return self._build_fallback_level_prompt(current_favour)
+                return self._build_fallback_level_prompt(current_favour, favour_levels=levels)
         
         # --- 旧行为：返回全部等级（兼容）---
         lines = ["- 好感度等级：根据好感度数值的高低，共分为以下等级。"]
-        for i, lv in enumerate(self.favour_levels):
+        for i, lv in enumerate(levels):
             name = lv.get("name", f"等级{i+1}")
             desc = lv.get("desc", "")
             min_val = lv.get("min", 0)
@@ -2468,7 +2800,11 @@ class FavourManagerTool(Star):
         
         return "\n".join(lines)
 
-    def _build_fallback_level_prompt(self, current_favour: int) -> str:
+    def _build_fallback_level_prompt(
+        self,
+        current_favour: int,
+        favour_levels: Optional[List[Dict]] = None,
+    ) -> str:
         """兜底好感度等级：当好感度不处于任何已配置区间时，找到最接近的等级并构建提示。
         
         处理三种情况：
@@ -2476,13 +2812,14 @@ class FavourManagerTool(Star):
         2. 好感度低于所有区间 → 参考最低区间，态度应更强于该等级
         3. 好感度处于两个区间的间隙中 → 同时参考上下两个邻近等级，据此推断态度
         """
-        if not self.favour_levels:
+        levels = self.favour_levels if favour_levels is None else favour_levels
+        if not levels:
             return f"- 当前好感度 {current_favour}，未配置任何好感度等级。"
         
         # 计算每个等级区间到当前好感度的距离，并记录方向
         # distance > 0: 当前值高于该区间; distance < 0: 当前值低于该区间
         level_distances = []
-        for lv in self.favour_levels:
+        for lv in levels:
             min_val = lv.get("min", -999)
             max_val = lv.get("max", 999)
             if current_favour > max_val:
@@ -2590,17 +2927,19 @@ class FavourManagerTool(Star):
             # 平台级缓存（对全局/非全局模式都生效）：兜底同平台其他会话的搭话
             platform = origin.split(":")[0] if ":" in origin else origin
             if platform and platform not in self._platform_cache and hasattr(event, 'platform_meta'):
-                self._platform_cache[platform] = {
-                    "platform_meta": event.platform_meta,
-                    "self_id": getattr(event.message_obj, 'self_id', '') if hasattr(event, 'message_obj') else ''
-                }
-                if self.is_global_favour and not self._deferred_migration_done:
-                    self._deferred_migration_done = True
-                    asyncio.create_task(
-                        self.db_manager.auto_migrate_global_to_adapters(
-                            known_platforms=self._get_known_platform_ids()
+                meta_id = getattr(event.platform_meta, "id", None)
+                if not meta_id or meta_id == platform:
+                    self._platform_cache[platform] = {
+                        "platform_meta": event.platform_meta,
+                        "self_id": getattr(event.message_obj, 'self_id', '') if hasattr(event, 'message_obj') else ''
+                    }
+                    if self.is_global_favour and not self._deferred_migration_done:
+                        self._deferred_migration_done = True
+                        asyncio.create_task(
+                            self.db_manager.auto_migrate_global_to_adapters(
+                                known_platforms=self._get_known_platform_ids()
+                            )
                         )
-                    )
         except Exception:
             pass
 
@@ -2623,17 +2962,19 @@ class FavourManagerTool(Star):
                 self._last_events[origin] = event
                 platform = origin.split(":")[0] if ":" in origin else origin
                 if platform and platform not in self._platform_cache and hasattr(event, 'platform_meta'):
-                    self._platform_cache[platform] = {
-                        "platform_meta": event.platform_meta,
-                        "self_id": getattr(event.message_obj, 'self_id', '') if hasattr(event, 'message_obj') else ''
-                    }
-                    if self.is_global_favour and not self._deferred_migration_done:
-                        self._deferred_migration_done = True
-                        asyncio.create_task(
-                            self.db_manager.auto_migrate_global_to_adapters(
-                                known_platforms=self._get_known_platform_ids()
+                    meta_id = getattr(event.platform_meta, "id", None)
+                    if not meta_id or meta_id == platform:
+                        self._platform_cache[platform] = {
+                            "platform_meta": event.platform_meta,
+                            "self_id": getattr(event.message_obj, 'self_id', '') if hasattr(event, 'message_obj') else ''
+                        }
+                        if self.is_global_favour and not self._deferred_migration_done:
+                            self._deferred_migration_done = True
+                            asyncio.create_task(
+                                self.db_manager.auto_migrate_global_to_adapters(
+                                    known_platforms=self._get_known_platform_ids()
+                                )
                             )
-                        )
 
             if not self._is_shared_session(session_id):
                 if self.allowed_sessions and not self._session_in_list(session_id, self.allowed_sessions):
@@ -2672,8 +3013,13 @@ class FavourManagerTool(Star):
                 current_favour = record.favour
                 current_relationship = record.relationship or "无"
             else:
-                current_favour = await self._get_initial_favour(event)
-                current_relationship = "无"
+                seed_rec = await self._resolve_seed_record_for_session(user_id, session_id)
+                if seed_rec is not None:
+                    current_favour = max(self.min_favour_value, min(self.max_favour_value, seed_rec.favour))
+                    current_relationship = seed_rec.relationship or "无"
+                else:
+                    current_favour = await self._get_initial_favour(event)
+                    current_relationship = "无"
 
             # 获取 Admin Status
             if event.is_admin():
@@ -2722,21 +3068,35 @@ class FavourManagerTool(Star):
                     if rel_rows:
                         relationship_table_str = "\n".join(rel_rows)
 
+            # 解析当前人格对应的独立判定模式 & 好感分级（未开启或未配置时回退全局默认）
+            active_persona_id: Optional[str] = None
+            if getattr(self, "persona_overrides_enabled", False):
+                active_persona_id = await self._resolve_active_persona_id(event)
+            eff_mode, eff_custom_prompt, eff_levels = self._get_effective_persona_rules(active_persona_id)
+
             # 3. 消息中被提及（@）用户的好感度与关系上下文（非合成事件时提取）
             mentioned_users_str = ""
             if not is_synthetic:
-                mentioned_users_str = await self._build_mentioned_users_context(event, user_id)
+                mentioned_users_str = await self._build_mentioned_users_context(
+                    event, user_id, favour_levels=eff_levels
+                )
 
             # ============================================================
             # 构建模式指令（静态，不含动态变量引用）
             # ============================================================
-            mode_instruction = self._build_mode_instruction()
-            custom_mode_override = self._build_custom_mode_override()
+            mode_instruction = self._build_mode_instruction(
+                favour_mode=eff_mode, custom_prompt=eff_custom_prompt
+            )
+            custom_mode_override = self._build_custom_mode_override(
+                favour_mode=eff_mode, custom_prompt=eff_custom_prompt
+            )
 
             # ============================================================
             # 构建动态数据
             # ============================================================
-            levels_rule = self._build_favour_levels_prompt(current_favour=current_favour)
+            levels_rule = self._build_favour_levels_prompt(
+                current_favour=current_favour, favour_levels=eff_levels
+            )
             exclusive_db_text = exclusive_prompt_addon if exclusive_prompt_addon else "无"
             rel_context = f"\n关系表:\n{relationship_table_str}" if relationship_table_str else ""
             if mentioned_users_str:
@@ -2987,7 +3347,13 @@ class FavourManagerTool(Star):
             session_id = self._get_session_id(event, target_uid=target_user_id)
             
             record = await self.db_manager.get_favour(target_user_id, session_id)
-            old_fav = record.favour if record else await self._get_initial_favour(event, target_uid=target_user_id)
+            seed_rec = None if record else await self._resolve_seed_record_for_session(target_user_id, session_id)
+            if record:
+                old_fav = record.favour
+            elif seed_rec is not None:
+                old_fav = max(self.min_favour_value, min(self.max_favour_value, seed_rec.favour))
+            else:
+                old_fav = await self._get_initial_favour(event, target_uid=target_user_id)
             
             new_fav = old_fav + data['change']
             new_fav = max(self.min_favour_value, min(self.max_favour_value, new_fav))
@@ -3004,8 +3370,9 @@ class FavourManagerTool(Star):
                 uniq = data['unique'] if data['unique'] is not None else False
                 logger.info(f"LLM主动确认关系：目标 {target_user_id}，关系={rel}，唯一={uniq}")
             else:
-                rel = data['rel'] if data['rel'] else (record.relationship if record else "")
-                uniq = data['unique'] if data['unique'] is not None else (record.is_unique if record else False)
+                base_rec = record or seed_rec
+                rel = data['rel'] if data['rel'] else (base_rec.relationship if base_rec else "")
+                uniq = data['unique'] if data['unique'] is not None else (base_rec.is_unique if base_rec else False)
             
             if new_fav < 0 and rel:
                 rel = ""
@@ -3055,14 +3422,23 @@ class FavourManagerTool(Star):
         target_uid = self._get_target_uid(event, target) or str(event.get_sender_id())
         is_self_query = target_uid == str(event.get_sender_id())
         
-        # 权限检查：查询他人好感度需要权限，查询自己按配置开关
+        # 权限检查：
+        # 1. 查询自己：按群聊/私聊普通用户开关判定；
+        # 2. 查询他人：当 allow_query_others=False 时仅管理员可查，开启后亦须满足当前场景普通用户查询开关。
+        is_group = bool(event.get_group_id())
         if not is_self_query:
             if not await self._check_permission(event, PermLevel.ADMIN):
-                yield event.plain_result("权限不足：查询他人好感度需要管理员及以上权限。")
-                return
+                if not getattr(self, "query_allow_others", False):
+                    yield event.plain_result("权限不足：当前配置仅允许查询自己的好感度。")
+                    return
+                if is_group and not self.query_group_normal:
+                    yield event.plain_result("群聊好感度查询已关闭，仅管理员可查询。")
+                    return
+                if not is_group and not self.query_private_normal:
+                    yield event.plain_result("私聊好感度查询已关闭，仅管理员可查询。")
+                    return
         else:
             # 自己查询自己
-            is_group = bool(event.get_group_id())
             if is_group and not self.query_group_normal:
                 if not await self._check_permission(event, PermLevel.ADMIN):
                     yield event.plain_result("群聊好感度查询已关闭，仅管理员可查询。")
@@ -3091,9 +3467,11 @@ class FavourManagerTool(Star):
         
         session_id = self._get_session_id(event, target_uid=target_uid)
         record = await self.db_manager.get_favour(target_uid, session_id)
-        fav = record.favour if record else await self._get_initial_favour(event, target_uid=target_uid)
-        rel = record.relationship if record else "无"
-        uniq = " (唯一)" if record and record.is_unique else ""
+        seed_rec = None if record else await self._resolve_seed_record_for_session(target_uid, session_id)
+        eff_rec = record or seed_rec
+        fav = eff_rec.favour if eff_rec else await self._get_initial_favour(event, target_uid=target_uid)
+        rel = (eff_rec.relationship or "无") if eff_rec else "无"
+        uniq = " (唯一)" if eff_rec and eff_rec.is_unique else ""
         
         name = await self._get_user_display_name(event, target_uid)
         
@@ -3103,12 +3481,13 @@ class FavourManagerTool(Star):
     @filter.command("查询当前好感度", alias={'查当前好感度', '查询本群好感度', '查本群好感度', '查群好感度', '查询群好感度', '当前好感度', '本群好感度', '群好感度'})
     async def query_current_session_favour(self, event: AstrMessageEvent, page: int = 1):
         """查询当前会话的所有好感度记录 (支持分页)"""
-        # 权限检查：批量查询仅管理员可用
-        #################
-        if not await self._check_query_permission(event):
-            yield event.plain_result("权限不足：批量查询仅管理员可用。")
-            return
-        #################
+        # 权限检查：默认仅管理员可用；仅当 allow_query_current_list=True 且允许普通用户查询时才对普通用户放行
+        is_admin = await self._check_permission(event, PermLevel.ADMIN)
+        if not is_admin:
+            allow_list = bool(getattr(self, "query_allow_current_list", False))
+            if not allow_list or not await self._check_query_permission(event):
+                yield event.plain_result("权限不足：当前配置仅管理员可查询会话好感度列表。")
+                return
         if self.is_global_favour:
             yield event.plain_result("当前为全局（适配器共享）模式，此命令显示当前适配器内所有好感度记录。请使用【查询全局好感度】查看全部。")
             
@@ -3636,8 +4015,12 @@ class FavourManagerTool(Star):
         msg = ["⭐ 好感度插件命令菜单 ⭐"]
         
         msg.append("\n[通用命令]")
-        msg.append("- 查询好感度 [@用户]")
-        msg.append("- 查询当前好感度 [页码]")
+        if is_admin or getattr(self, "query_allow_others", False):
+            msg.append("- 查询好感度 [@用户]")
+        else:
+            msg.append("- 查询好感度")
+        if is_admin or getattr(self, "query_allow_current_list", False):
+            msg.append("- 查询当前好感度 [页码]")
         msg.append("- 好感度指令帮助")
         
         if can_modify or is_superuser:

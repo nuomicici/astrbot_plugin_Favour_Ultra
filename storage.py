@@ -1001,12 +1001,18 @@ class FavourDBManager:
         source_sid: str,
         target_sid: str,
         mode: str = "merge",
+        uid_filter: Optional[List[str]] = None,
+        only_existing: bool = False,
+        source_sids: Optional[List[str]] = None,
     ) -> Tuple[bool, str, int]:
         """将源会话数据复制到目标会话（session_id 以外字段全部迁移）。
 
         mode:
           - merge: 按 user_id 覆盖写入目标（目标中不存在的用户新增，存在的用源数据覆盖）
           - replace: 先清空目标会话再完整复制
+        uid_filter: 可选，仅复制指定 user_id 列表中的记录
+        only_existing: 为 True 时仅更新目标会话中已存在的 user_id，不插入新用户
+        source_sids: 可选多源会话列表（用于通配符/正则源合并同步；按 updated_at/last_interaction 较新者覆盖）
         Returns: (success, message, affected_count)
         """
         await self.init_db()
@@ -1014,15 +1020,39 @@ class FavourDBManager:
         target_sid = (target_sid or "").strip()
         if target_sid.endswith((":", ":UID", ":uid", ":user_id")):
             target_sid = target_sid.split(":", 1)[0].strip()
-        if not source_sid or not target_sid:
+        effective_sources = [s.strip() for s in (source_sids or []) if s and s.strip()]
+        if not effective_sources and source_sid:
+            effective_sources = [source_sid]
+        if not effective_sources or not target_sid:
             return False, "源/目标会话 UMO 不能为空", 0
-        if source_sid == target_sid:
+        # 剔除与目标完全相同的源
+        effective_sources = [s for s in effective_sources if s != target_sid]
+        if not effective_sources:
             return False, "源与目标会话不能相同", 0
 
+        uid_set = {str(u).strip() for u in (uid_filter or []) if str(u).strip()} or None
+
         try:
-            source_records = await self.get_all_in_session(source_sid)
+            # 收集并按 user_id 合并多源记录（同一 user_id 取较新的一条）
+            merged_by_uid: Dict[str, FavourRecord] = {}
+            for s_sid in effective_sources:
+                recs = await self.get_all_in_session(s_sid)
+                for r in recs:
+                    if uid_set is not None and str(r.user_id) not in uid_set:
+                        continue
+                    prev = merged_by_uid.get(r.user_id)
+                    if prev is None:
+                        merged_by_uid[r.user_id] = r
+                    else:
+                        prev_ts = prev.updated_at or prev.last_interaction or datetime.min
+                        cur_ts = r.updated_at or r.last_interaction or datetime.min
+                        if cur_ts >= prev_ts:
+                            merged_by_uid[r.user_id] = r
+
+            source_records = list(merged_by_uid.values())
             if not source_records:
-                return False, f"源会话无数据: {source_sid}", 0
+                src_label = source_sid or ", ".join(effective_sources)
+                return False, f"源会话无匹配数据: {src_label}", 0
 
             is_target_platform_global = (
                 self.is_shared_session_id(target_sid)
@@ -1031,7 +1061,7 @@ class FavourDBManager:
             )
 
             async with self.async_session() as session:
-                if mode == "replace":
+                if mode == "replace" and not only_existing:
                     if is_target_platform_global:
                         await session.execute(
                             delete(FavourRecord).where(
@@ -1075,7 +1105,8 @@ class FavourDBManager:
                         existing.updated_at = now
                         existing.last_interaction = src.last_interaction or existing.last_interaction
                         session.add(existing)
-                    else:
+                        affected += 1
+                    elif not only_existing:
                         session.add(FavourRecord(
                             user_id=src.user_id,
                             session_id=eff_target_sid,
@@ -1087,11 +1118,12 @@ class FavourDBManager:
                             updated_at=now,
                             last_interaction=src.last_interaction or now,
                         ))
-                    affected += 1
+                        affected += 1
 
                 await session.commit()
 
-            msg = f"已将 {affected} 条记录从 {source_sid} 复制到 {target_sid}（模式={mode}）"
+            src_label = source_sid or f"{len(effective_sources)} 个会话"
+            msg = f"已将 {affected} 条记录从 {src_label} 复制到 {target_sid}（模式={mode}{'，仅更新已有成员' if only_existing else ''}）"
             logger.info(f"[会话复制] {msg}")
             return True, msg, affected
         except Exception as e:
