@@ -8,6 +8,12 @@ let config = {};
 let originalConfig = {};
 let isDirtyState = false;
 
+// 按人格独立配置 UI 状态
+let _personasList = [];
+let _personasLoaded = false;
+let _selectedPersonaScope = ''; // '' = 全局默认，非空 = 具体 persona_id
+let _editingSyncPairIdx = -1; // -1 = 新增模式，>= 0 = 正在编辑的同步对索引
+
 // ==================== Bridge 桥接与 API 请求封装 ====================
 
 function getBridge() {
@@ -177,13 +183,22 @@ async function init() {
         .replace(/\r\n/g, '\n')
         .replace(/\n+$/, '');
     }
+    if (!config.persona_overrides || typeof config.persona_overrides !== 'object') {
+      config.persona_overrides = { enabled: false, profiles: {} };
+    }
+    if (!config.persona_overrides.profiles || typeof config.persona_overrides.profiles !== 'object') {
+      config.persona_overrides.profiles = {};
+    }
     originalConfig = deepClone(config);
+
+    // 预加载 AstrBot 人格列表（失败不阻塞主流程）
+    await loadPersonasList(false);
 
     // 动态读取并展示插件真实版本号
     const verTag = document.getElementById('brand-version-tag');
     if (verTag) {
       const bridge = getBridge();
-      const ver = config._plugin_version || (bridge && bridge.context && bridge.context.version) || 'v4.5.0';
+      const ver = config._plugin_version || (bridge && bridge.context && bridge.context.version) || 'v4.6.0';
       verTag.textContent = ver.startsWith('v') ? ver : 'v' + ver;
     }
 
@@ -578,49 +593,259 @@ function uiStringList({ path, label, placeholder = '输入项...' }) {
   `;
 }
 
+// ==================== 按人格独立配置辅助 ====================
+
+function ensurePersonaOverridesRoot() {
+  if (!config.persona_overrides || typeof config.persona_overrides !== 'object') {
+    config.persona_overrides = { enabled: false, profiles: {} };
+  }
+  if (!config.persona_overrides.profiles || typeof config.persona_overrides.profiles !== 'object') {
+    config.persona_overrides.profiles = {};
+  }
+  return config.persona_overrides;
+}
+
+function getPersonaProfile(pid, createIfMissing = false) {
+  const po = ensurePersonaOverridesRoot();
+  if (!pid) return null;
+  if (!po.profiles[pid] && createIfMissing) {
+    po.profiles[pid] = {
+      use_custom_mode: false,
+      favour_mode: getVal('favour_mode', 'galgame'),
+      favour_mode_custom_prompt: getVal('favour_mode_custom_prompt', ''),
+      use_custom_levels: false,
+      favour_levels: deepClone(getVal('favour_levels', [])),
+    };
+  }
+  return po.profiles[pid] || null;
+}
+
+function getAllSelectablePersonas() {
+  const po = ensurePersonaOverridesRoot();
+  const map = new Map();
+  (_personasList || []).forEach((p) => {
+    if (p && p.persona_id) {
+      map.set(p.persona_id, {
+        persona_id: p.persona_id,
+        prompt_preview: p.prompt_preview || '',
+        orphan: false,
+      });
+    }
+  });
+  Object.keys(po.profiles || {}).forEach((pid) => {
+    if (pid && !map.has(pid)) {
+      map.set(pid, {
+        persona_id: pid,
+        prompt_preview: '',
+        orphan: true,
+      });
+    }
+  });
+  return Array.from(map.values());
+}
+
+async function loadPersonasList(rerender = false) {
+  try {
+    const res = await apiGet('personas');
+    _personasList = Array.isArray(res?.personas) ? res.personas : [];
+    _personasLoaded = true;
+    if (rerender) {
+      const tab = currentTabName();
+      if (tab === 'basic' || tab === 'levels') {
+        renderTab(tab);
+      }
+    }
+  } catch (err) {
+    console.warn('获取 AstrBot 人格列表失败:', err);
+    _personasLoaded = true;
+  }
+}
+
+function renderPersonaScopeBar(tabKey) {
+  const po = ensurePersonaOverridesRoot();
+  const enabled = !!po.enabled;
+  const personas = getAllSelectablePersonas();
+
+  // 若当前选中的人格已不存在且无配置，回退至全局
+  if (_selectedPersonaScope && !personas.some((p) => p.persona_id === _selectedPersonaScope)) {
+    _selectedPersonaScope = '';
+  }
+
+  const scopeOptions = [['', '🌐 全局默认（所有人格共用 / 回退基准）']];
+  personas.forEach((p) => {
+    const prof = po.profiles[p.persona_id];
+    const tags = [];
+    if (prof?.use_custom_mode) tags.push('判定');
+    if (prof?.use_custom_levels) tags.push('分级');
+    if (p.orphan) tags.push('已删除');
+    const suffix = tags.length ? ` [${tags.join(' / ')}]` : '';
+    scopeOptions.push([p.persona_id, `🎭 ${p.persona_id}${suffix}`]);
+  });
+
+  const isPersonaSelected = !!_selectedPersonaScope;
+  const curProfile = isPersonaSelected ? getPersonaProfile(_selectedPersonaScope, false) : null;
+  const selectedMeta = personas.find((p) => p.persona_id === _selectedPersonaScope);
+  const customFlagKey = tabKey === 'levels' ? 'use_custom_levels' : 'use_custom_mode';
+  const customFlagLabel = tabKey === 'levels' ? '为该人格启用独立好感分级' : '为该人格启用独立判定规则';
+  const isCustomEnabledForTab = !!(curProfile && curProfile[customFlagKey]);
+
+  return `
+    <div class="persona-scope-bar">
+      <div class="persona-scope-top">
+        <div class="persona-scope-title-wrap">
+          <div class="persona-scope-title">
+            <span>按人格独立配置</span>
+            <span class="favour-badge ${enabled ? 'positive' : 'neutral'}">${enabled ? '已开启' : '未开启'}</span>
+          </div>
+          <div class="persona-scope-desc">
+            开启后可为不同 AstrBot 人格分别定制「判定规则」与「好感分级」；未单独配置的人格自动回退全局默认。
+          </div>
+        </div>
+        <div class="persona-scope-actions">
+          <label class="persona-inline-toggle">
+            <input type="checkbox" id="persona-overrides-enabled-toggle" ${enabled ? 'checked' : ''}>
+            <span>启用按人格独立配置</span>
+          </label>
+          <button class="btn-outline" type="button" data-act="refresh-personas" style="padding:5px 10px;font-size:0.76rem">刷新人格</button>
+        </div>
+      </div>
+
+      ${enabled ? `
+        <div class="persona-scope-controls">
+          <div class="form-group" style="flex:1;min-width:240px;margin:0">
+            <label class="form-label" style="margin-bottom:4px">当前编辑作用域</label>
+            ${renderStandaloneCustomSelect({
+              id: 'persona-scope-select',
+              value: _selectedPersonaScope,
+              options: scopeOptions
+            })}
+          </div>
+          ${isPersonaSelected ? `
+            <div class="persona-scope-sub-actions">
+              <label class="persona-inline-toggle">
+                <input type="checkbox" id="persona-tab-override-toggle" data-flag="${customFlagKey}" ${isCustomEnabledForTab ? 'checked' : ''}>
+                <span>${customFlagLabel}</span>
+              </label>
+              ${isCustomEnabledForTab ? `
+                <button class="btn-outline" type="button" data-act="copy-global-to-persona" style="padding:5px 10px;font-size:0.76rem">从全局复制</button>
+              ` : ''}
+              ${curProfile ? `
+                <button class="btn-ghost-danger" type="button" data-act="clear-persona-profile" title="清空该人格的全部独立配置" style="padding:4px 10px;font-size:0.76rem">重置该人格</button>
+              ` : ''}
+            </div>
+          ` : ''}
+        </div>
+        ${isPersonaSelected && selectedMeta?.orphan ? `
+          <div class="persona-scope-notice warn">该人格已从 AstrBot 中移除，可点击「重置该人格」清理残留配置。</div>
+        ` : ''}
+        ${isPersonaSelected && !isCustomEnabledForTab ? `
+          <div class="persona-scope-notice">
+            当前人格「${escapeHtml(_selectedPersonaScope)}」的${tabKey === 'levels' ? '好感分级' : '判定规则'}尚未启用独立覆写，运行时将自动沿用<strong>全局默认</strong>配置。勾选上方「${customFlagLabel}」即可开始定制。
+          </div>
+        ` : ''}
+      ` : ''}
+    </div>
+  `;
+}
+
 // ==================== 1. 基础设置 Tab ====================
 
 function renderBasicTab() {
+  const po = ensurePersonaOverridesRoot();
+  const usePersonaMode = !!(po.enabled && _selectedPersonaScope);
+  const curProfile = usePersonaMode ? getPersonaProfile(_selectedPersonaScope, false) : null;
+  const editingPersonaMode = !!(usePersonaMode && curProfile && curProfile.use_custom_mode);
+
+  const activeMode = editingPersonaMode
+    ? (curProfile.favour_mode || 'galgame')
+    : getVal('favour_mode', 'galgame');
+  const activeCustomPrompt = editingPersonaMode
+    ? (curProfile.favour_mode_custom_prompt || '')
+    : getVal('favour_mode_custom_prompt', '');
+
   return `
     <div class="bento-grid">
       ${uiBentoCard({
         title: '好感度运行模式',
-        desc: '调整好感度评定准则与排序机制',
+        desc: editingPersonaMode
+          ? `正在编辑人格「${escapeHtml(_selectedPersonaScope)}」的专属判定模式与提示词`
+          : '调整好感度评定准则与排序机制（支持按 AstrBot 人格独立配置判定规则）',
+        fullWidth: true,
         iconSvg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20V10M18 20V4M6 20v-4"/></svg>',
         content: `
-          <div class="form-row">
-            ${uiSelect({
-              path: 'favour_mode',
-              label: '判定模式',
-              options: [
-                ['galgame', 'Galgame 模式（容易提升，情感丰富）'],
-                ['realistic', '拟真模式（严格严谨，步长适中）'],
-                ['custom', '自定义模式（使用自定义判定提示词）']
-              ],
-              hint: '影响提升好感度的宽容度'
-            })}
-            ${uiSelect({
-              path: 'group_sort_by',
-              label: '列表排序方式',
-              options: [
-                ['default', '默认（添加时间）'],
-                ['favour', '按好感度降序'],
-                ['nickname', '按用户昵称'],
-                ['userid', '按用户 ID']
-              ]
-            })}
-          </div>
-          ${getVal('favour_mode', 'galgame') === 'custom' ? `
+          ${renderPersonaScopeBar('basic')}
+          ${usePersonaMode && !editingPersonaMode ? `
             <div class="form-row">
-              ${uiTextarea({
-                path: 'favour_mode_custom_prompt',
-                label: '自定义判定提示词',
-                rows: 10,
-                hint: '仅「自定义模式」生效。直接书写判定规则，将注入 LLM 的 <ScoringMode> 段落',
-                placeholder: '例如：&#10;判定规则：&#10;1. 若用户……→ [好感度 上升]&#10;2. 若用户……→ [好感度 降低]&#10;原则：……'
+              ${uiSelect({
+                path: 'group_sort_by',
+                label: '列表排序方式（全局）',
+                options: [
+                  ['default', '默认（添加时间）'],
+                  ['favour', '按好感度降序'],
+                  ['nickname', '按用户昵称'],
+                  ['userid', '按用户 ID']
+                ]
               })}
             </div>
-          ` : ''}
+          ` : `
+            <div class="form-row">
+              ${editingPersonaMode ? `
+                <div class="form-group">
+                  <label class="form-label">
+                    <span>人格专属判定模式（${escapeHtml(_selectedPersonaScope)}）</span>
+                    <span class="form-label-hint">仅对当前选中人格生效</span>
+                  </label>
+                  ${renderStandaloneCustomSelect({
+                    id: 'persona-favour-mode-select',
+                    value: activeMode,
+                    options: [
+                      ['galgame', 'Galgame 模式（容易提升，情感丰富）'],
+                      ['realistic', '拟真模式（严格严谨，步长适中）'],
+                      ['custom', '自定义模式（使用自定义判定提示词）']
+                    ]
+                  })}
+                </div>
+              ` : uiSelect({
+                path: 'favour_mode',
+                label: '判定模式（全局默认）',
+                options: [
+                  ['galgame', 'Galgame 模式（容易提升，情感丰富）'],
+                  ['realistic', '拟真模式（严格严谨，步长适中）'],
+                  ['custom', '自定义模式（使用自定义判定提示词）']
+                ],
+                hint: '影响提升好感度的宽容度'
+              })}
+              ${uiSelect({
+                path: 'group_sort_by',
+                label: '列表排序方式',
+                options: [
+                  ['default', '默认（添加时间）'],
+                  ['favour', '按好感度降序'],
+                  ['nickname', '按用户昵称'],
+                  ['userid', '按用户 ID']
+                ]
+              })}
+            </div>
+            ${activeMode === 'custom' ? `
+              <div class="form-row">
+                ${editingPersonaMode ? `
+                  <div class="form-group full">
+                    <label class="form-label">
+                      <span>人格专属自定义判定提示词（${escapeHtml(_selectedPersonaScope)}）</span>
+                      <span class="form-label-hint">仅当前人格使用「自定义模式」时注入 &lt;ScoringModeOverride&gt;</span>
+                    </label>
+                    <textarea id="persona-custom-prompt" class="form-textarea" rows="10" placeholder="例如：&#10;判定规则：&#10;1. 若用户……→ [好感度 上升]&#10;2. 若用户……→ [好感度 降低]&#10;原则：……">${escapeHtml(activeCustomPrompt)}</textarea>
+                  </div>
+                ` : uiTextarea({
+                  path: 'favour_mode_custom_prompt',
+                  label: '自定义判定提示词',
+                  rows: 10,
+                  hint: '仅「自定义模式」生效。直接书写判定规则，将注入 LLM 的 <ScoringMode> 段落',
+                  placeholder: '例如：&#10;判定规则：&#10;1. 若用户……→ [好感度 上升]&#10;2. 若用户……→ [好感度 降低]&#10;原则：……'
+                })}
+              </div>
+            ` : ''}
+          `}
         `
       })}
 
@@ -668,8 +893,37 @@ function renderBasicTab() {
 
 // ==================== 2. 好感分级 Tab ====================
 
+function getActiveLevelsArray() {
+  const po = ensurePersonaOverridesRoot();
+  if (po.enabled && _selectedPersonaScope) {
+    const prof = getPersonaProfile(_selectedPersonaScope, false);
+    if (prof && prof.use_custom_levels) {
+      if (!Array.isArray(prof.favour_levels)) prof.favour_levels = [];
+      return prof.favour_levels;
+    }
+  }
+  return getVal('favour_levels', []);
+}
+
+function setActiveLevelsArray(levels) {
+  const po = ensurePersonaOverridesRoot();
+  if (po.enabled && _selectedPersonaScope) {
+    const prof = getPersonaProfile(_selectedPersonaScope, false);
+    if (prof && prof.use_custom_levels) {
+      prof.favour_levels = levels;
+      return;
+    }
+  }
+  setVal('favour_levels', levels);
+}
+
 function renderLevelsTab() {
-  const levels = getVal('favour_levels', []);
+  const po = ensurePersonaOverridesRoot();
+  const usePersonaScope = !!(po.enabled && _selectedPersonaScope);
+  const curProfile = usePersonaScope ? getPersonaProfile(_selectedPersonaScope, false) : null;
+  const editingPersonaLevels = !!(usePersonaScope && curProfile && curProfile.use_custom_levels);
+  const levels = editingPersonaLevels ? (curProfile.favour_levels || []) : getVal('favour_levels', []);
+
   return `
     <div class="bento-card full-width">
       <div class="bento-header">
@@ -678,39 +932,55 @@ function renderLevelsTab() {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/></svg>
           </div>
           <div>
-            <div class="bento-title">好感度等级区间与人设反应</div>
-            <div class="bento-desc">至少设置 3 个分级；前 7 个描述可选，第 8 个起描述必填。</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- 可视化光谱栏 -->
-      <div class="spectrum-container">
-        <div class="spectrum-header">
-          <span>好感度连续谱预览</span>
-          <span id="spectrum-summary">${levels.length} 个等级阶段</span>
-        </div>
-        <div class="spectrum-bar-wrap" id="level-spectrum-bar"></div>
-      </div>
-
-      <!-- 分级列表 -->
-      <div class="dyn-list-container" id="level-list-body">
-        ${levels.map((lv, idx) => `
-          <div class="dyn-row-card">
-            <span class="dyn-index-badge">${idx + 1}</span>
-            <div class="dyn-fields">
-              <input type="number" class="form-input" style="max-width:90px" id="lv-min-${idx}" value="${lv.min}" placeholder="Min" title="最低分">
-              <span style="color:var(--text-dim)">~</span>
-              <input type="number" class="form-input" style="max-width:90px" id="lv-max-${idx}" value="${lv.max}" placeholder="Max" title="最高分">
-              <input type="text" class="form-input" style="max-width:130px" id="lv-name-${idx}" value="${escapeHtml(lv.name)}" placeholder="等级名称">
-              <input type="text" class="form-input" style="flex:1;min-width:200px" id="lv-desc-${idx}" value="${escapeHtml(lv.desc || '')}" placeholder="${idx >= 7 ? '(必填) 角色态度描述' : '(可选) 角色态度描述'}">
+            <div class="bento-title">
+              好感度等级区间与人设反应
+              ${editingPersonaLevels ? `<span class="favour-badge positive" style="margin-left:8px">人格：${escapeHtml(_selectedPersonaScope)}</span>` : ''}
             </div>
-            <button class="btn-ghost-danger" data-act="del-level-row" data-idx="${idx}" title="删除该分级">&times;</button>
+            <div class="bento-desc">至少设置 3 个分级；前 7 个描述可选，第 8 个起描述必填。支持按 AstrBot 人格独立定制分级。</div>
           </div>
-        `).join('')}
+        </div>
       </div>
 
-      <button class="btn-dashed-add" data-act="add-level-row">+ 添加新分级</button>
+      ${renderPersonaScopeBar('levels')}
+
+      ${usePersonaScope && !editingPersonaLevels ? `
+        <!-- 未开启该人格独立分级时仅展示全局预览 -->
+        <div class="spectrum-container" style="opacity:0.75">
+          <div class="spectrum-header">
+            <span>当前继承的全局好感度连续谱（只读预览）</span>
+            <span id="spectrum-summary">${levels.length} 个等级阶段</span>
+          </div>
+          <div class="spectrum-bar-wrap" id="level-spectrum-bar"></div>
+        </div>
+      ` : `
+        <!-- 可视化光谱栏 -->
+        <div class="spectrum-container">
+          <div class="spectrum-header">
+            <span>${editingPersonaLevels ? `人格「${escapeHtml(_selectedPersonaScope)}」好感度连续谱预览` : '好感度连续谱预览（全局默认）'}</span>
+            <span id="spectrum-summary">${levels.length} 个等级阶段</span>
+          </div>
+          <div class="spectrum-bar-wrap" id="level-spectrum-bar"></div>
+        </div>
+
+        <!-- 分级列表 -->
+        <div class="dyn-list-container" id="level-list-body">
+          ${levels.map((lv, idx) => `
+            <div class="dyn-row-card">
+              <span class="dyn-index-badge">${idx + 1}</span>
+              <div class="dyn-fields">
+                <input type="number" class="form-input" style="max-width:90px" id="lv-min-${idx}" value="${lv.min}" placeholder="Min" title="最低分">
+                <span style="color:var(--text-dim)">~</span>
+                <input type="number" class="form-input" style="max-width:90px" id="lv-max-${idx}" value="${lv.max}" placeholder="Max" title="最高分">
+                <input type="text" class="form-input" style="max-width:130px" id="lv-name-${idx}" value="${escapeHtml(lv.name)}" placeholder="等级名称">
+                <input type="text" class="form-input" style="flex:1;min-width:200px" id="lv-desc-${idx}" value="${escapeHtml(lv.desc || '')}" placeholder="${idx >= 7 ? '(必填) 角色态度描述' : '(可选) 角色态度描述'}">
+              </div>
+              <button class="btn-ghost-danger" data-act="del-level-row" data-idx="${idx}" title="删除该分级">&times;</button>
+            </div>
+          `).join('')}
+        </div>
+
+        <button class="btn-dashed-add" data-act="add-level-row">+ 添加新分级</button>
+      `}
     </div>
   `;
 }
@@ -719,7 +989,7 @@ function updateLevelSpectrum() {
   const bar = document.getElementById('level-spectrum-bar');
   if (!bar) return;
 
-  const levels = getVal('favour_levels', []);
+  const levels = getActiveLevelsArray();
   if (!levels.length) {
     bar.innerHTML = '<div style="padding:4px 12px;font-size:0.75rem;color:var(--text-dim);">暂无分级数据</div>';
     return;
@@ -955,25 +1225,38 @@ function renderPermTab() {
     <div class="bento-grid">
       ${uiBentoCard({
         title: '好感度查询权限',
-        desc: '控制普通用户是否能够使用查询指令',
+        desc: '控制普通用户是否能够查询自己、他人及当前会话列表（管理员始终不受限）',
+        fullWidth: true,
         iconSvg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>',
         content: `
           <div class="form-row">
             ${uiSelect({
               path: 'query_permission.group_normal_user',
-              label: '群聊普通用户查询',
+              label: '群聊普通用户查询自己',
               options: [
-                [true, '允许所有人查询'],
+                [true, '允许查询自己'],
                 [false, '仅管理员可查']
               ]
             })}
             ${uiSelect({
               path: 'query_permission.private_normal_user',
-              label: '私聊普通用户查询',
+              label: '私聊普通用户查询自己',
               options: [
-                [true, '允许所有人查询'],
+                [true, '允许查询自己'],
                 [false, '仅管理员可查']
               ]
+            })}
+          </div>
+          <div class="form-row">
+            ${uiSwitch({
+              path: 'query_permission.allow_query_others',
+              label: '允许普通用户查询他人好感度',
+              desc: '关闭（推荐）时普通用户使用「查询好感度 @他人/UID」将被拦截，仅可查询自己的好感度'
+            })}
+            ${uiSwitch({
+              path: 'query_permission.allow_query_current_list',
+              label: '允许普通用户查询当前会话列表',
+              desc: '关闭（推荐）时「查询当前/本群好感度」仅管理员可用，防止普通用户通过群列表看到他人好感度'
             })}
           </div>
         `
@@ -1796,32 +2079,83 @@ function renderMigrateTab() {
       })}
 
       ${uiBentoCard({
-        title: '双向完全同步对管理',
-        desc: '配置同步对后，两个会话的好感/关系变动将实时双向同步（如 QQ群 与 WebChat）',
+        title: '会话同步规则管理',
+        desc: '支持精确 UMO / 通配符 / 正则匹配、双向或单向同步、指定 UID 过滤及同步范围控制（可连通全局池与独立会话）',
         fullWidth: true,
         iconSvg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 014-4h14M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 01-4 4H3"/></svg>',
         content: `
+          <div id="sync-pair-form-banner" class="hidden" style="margin-bottom:10px;padding:8px 12px;border-radius:var(--radius-md);background:var(--accent-amber-bg);font-size:0.8rem;display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <span id="sync-pair-form-banner-text">正在编辑同步规则</span>
+            <button class="btn-outline" type="button" id="btn-cancel-edit-sync" style="padding:3px 10px;font-size:0.75rem">取消编辑</button>
+          </div>
           <div class="form-row">
             <div class="form-group">
-              <label class="form-label">会话 A UMO</label>
-              <input type="text" id="sync-pair-a" class="form-input" placeholder="aiocqhttp:GroupMessage:123456">
+              <label class="form-label">会话 A（源）UMO / 模式</label>
+              <input type="text" id="sync-pair-a" class="form-input" placeholder="如 aiocqhttp:GroupMessage:123456_* 或 aiocqhttp">
             </div>
             <div class="form-group">
-              <label class="form-label">会话 B UMO</label>
-              <input type="text" id="sync-pair-b" class="form-input" placeholder="webchat:FriendMessage:abc">
+              <label class="form-label">会话 B（目标）UMO / 模式</label>
+              <input type="text" id="sync-pair-b" class="form-input" placeholder="如 aiocqhttp:FriendMessage:123456">
             </div>
             <div class="form-group">
               <label class="form-label">备注名称 (可选)</label>
-              <input type="text" id="sync-pair-note" class="form-input" placeholder="例如：主群与网页端同步">
+              <input type="text" id="sync-pair-note" class="form-input" placeholder="例如：群子会话单向同步到私聊">
             </div>
           </div>
-          <button class="btn-dashed-add" id="btn-add-sync-pair">+ 添加同步对</button>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">匹配模式</label>
+              ${renderStandaloneCustomSelect({
+                id: 'sync-match-mode-select',
+                value: 'exact',
+                options: [
+                  ['exact', '精确匹配（支持纯平台名如 aiocqhttp）'],
+                  ['wildcard', '通配符（支持 * ?，如 GroupMessage:123_*）'],
+                  ['regex', '正则表达式（如 ^aiocqhttp:GroupMessage:123_[0-9]+$）']
+                ]
+              })}
+            </div>
+            <div class="form-group">
+              <label class="form-label">同步方向</label>
+              ${renderStandaloneCustomSelect({
+                id: 'sync-direction-select',
+                value: 'both',
+                options: [
+                  ['both', '双向同步（A ⇄ B）'],
+                  ['a_to_b', '仅单向 A → B（A 变动同步到 B）'],
+                  ['b_to_a', '仅单向 B → A（B 变动同步到 A）']
+                ]
+              })}
+            </div>
+            <div class="form-group">
+              <label class="form-label">成员同步范围</label>
+              ${renderStandaloneCustomSelect({
+                id: 'sync-scope-select',
+                value: 'all',
+                options: [
+                  ['all', '全部同步（目标无该用户时自动插入）'],
+                  ['existing_only', '仅同步目标已存在的 UID（不自动新增）'],
+                  ['existing_or_insert', '同步目标已有 UID + 首次插入时从源拉取']
+                ]
+              })}
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group full">
+              <label class="form-label">
+                <span>限定同步的用户 UID（可选）</span>
+                <span class="form-label-hint">多个 UID 用逗号或空格分隔；留空表示对该会话所有用户生效</span>
+              </label>
+              <input type="text" id="sync-pair-uids" class="form-input" placeholder="例如：123456, 789012（留空 = 不限 UID）">
+            </div>
+          </div>
+          <button class="btn-dashed-add" id="btn-add-sync-pair">+ 添加同步规则</button>
 
           <div class="section-banner" style="margin-top:20px;">
-            <div class="section-title"><div class="section-pill"></div> 已启用的同步对</div>
+            <div class="section-title"><div class="section-pill"></div> 已配置的同步规则</div>
           </div>
           <div id="sync-pairs-list-wrap">
-            <div style="color:var(--text-dim);font-size:0.8rem">暂无同步对</div>
+            <div style="color:var(--text-dim);font-size:0.8rem">暂无同步规则</div>
           </div>
         `
       })}
@@ -1904,23 +2238,106 @@ async function initMigrateTabLogic() {
     _pendingMigrateSource = '';
   }
 
+  const getStandaloneSelectVal = (id, fallback) => {
+    return document.getElementById(id)?.querySelector('input[type="hidden"]')?.value || fallback;
+  };
+  const setStandaloneSelectVal = (id, val) => {
+    const container = document.getElementById(id);
+    if (!container) return;
+    const opt = container.querySelector(`.custom-select-option[data-val="${val}"]`);
+    if (opt) {
+      container.querySelectorAll('.custom-select-option').forEach((o) => o.classList.remove('selected'));
+      opt.classList.add('selected');
+      const disp = container.querySelector('.custom-select-value');
+      const txt = opt.querySelector('.custom-select-option-text')?.textContent || val;
+      if (disp) disp.textContent = txt;
+    }
+    const hid = container.querySelector('input[type="hidden"]');
+    if (hid) hid.value = val;
+  };
+
+  const resetSyncForm = () => {
+    _editingSyncPairIdx = -1;
+    const inpA = document.getElementById('sync-pair-a');
+    const inpB = document.getElementById('sync-pair-b');
+    const inpNote = document.getElementById('sync-pair-note');
+    const inpUids = document.getElementById('sync-pair-uids');
+    if (inpA) inpA.value = '';
+    if (inpB) inpB.value = '';
+    if (inpNote) inpNote.value = '';
+    if (inpUids) inpUids.value = '';
+    setStandaloneSelectVal('sync-match-mode-select', 'exact');
+    setStandaloneSelectVal('sync-direction-select', 'both');
+    setStandaloneSelectVal('sync-scope-select', 'all');
+    const banner = document.getElementById('sync-pair-form-banner');
+    if (banner) banner.classList.add('hidden');
+    if (addSyncBtn) addSyncBtn.textContent = '+ 添加同步规则';
+  };
+
+  const cancelEditBtn = document.getElementById('btn-cancel-edit-sync');
+  if (cancelEditBtn) cancelEditBtn.onclick = resetSyncForm;
+
+  // 供 renderSyncPairs 点击「编辑」回填表单
+  window._fillSyncPairFormForEdit = (idx) => {
+    const p = _syncPairs[idx];
+    if (!p) return;
+    _editingSyncPairIdx = idx;
+    const inpA = document.getElementById('sync-pair-a');
+    const inpB = document.getElementById('sync-pair-b');
+    const inpNote = document.getElementById('sync-pair-note');
+    const inpUids = document.getElementById('sync-pair-uids');
+    if (inpA) inpA.value = p.a || '';
+    if (inpB) inpB.value = p.b || '';
+    if (inpNote) inpNote.value = p.note || '';
+    if (inpUids) inpUids.value = Array.isArray(p.uid_filter) ? p.uid_filter.join(', ') : '';
+    setStandaloneSelectVal('sync-match-mode-select', p.match_mode || 'exact');
+    setStandaloneSelectVal('sync-direction-select', p.direction || 'both');
+    setStandaloneSelectVal('sync-scope-select', p.sync_scope || 'all');
+    const banner = document.getElementById('sync-pair-form-banner');
+    const bannerText = document.getElementById('sync-pair-form-banner-text');
+    if (banner) banner.classList.remove('hidden');
+    if (bannerText) bannerText.textContent = `正在编辑规则 #${idx + 1}（${p.note || p.a}）`;
+    if (addSyncBtn) addSyncBtn.textContent = '💾 保存同步规则修改';
+    inpA?.focus();
+  };
+
   if (addSyncBtn) {
     addSyncBtn.onclick = async () => {
       const a = (document.getElementById('sync-pair-a')?.value || '').trim();
       const b = (document.getElementById('sync-pair-b')?.value || '').trim();
       const note = (document.getElementById('sync-pair-note')?.value || '').trim();
+      const uidRaw = (document.getElementById('sync-pair-uids')?.value || '').trim();
+      const matchMode = getStandaloneSelectVal('sync-match-mode-select', 'exact');
+      const direction = getStandaloneSelectVal('sync-direction-select', 'both');
+      const syncScope = getStandaloneSelectVal('sync-scope-select', 'all');
 
-      if (!a || !b) return toast('请填写双方 UMO', 'warn');
-      if (a === b) return toast('双方 UMO 不能相同', 'warn');
+      if (!a || !b) return toast('请填写会话 A 与会话 B', 'warn');
+      if (matchMode === 'exact' && a === b) return toast('精确匹配模式下双方 UMO 不能相同', 'warn');
+
+      const payload = {
+        action: _editingSyncPairIdx >= 0 ? 'update' : 'add',
+        a,
+        b,
+        note,
+        match_mode: matchMode,
+        direction,
+        sync_scope: syncScope,
+        uid_filter: uidRaw,
+        enabled: _editingSyncPairIdx >= 0 ? (_syncPairs[_editingSyncPairIdx]?.enabled !== false) : true,
+      };
+      if (_editingSyncPairIdx >= 0) {
+        payload.index = _editingSyncPairIdx;
+      }
 
       try {
-        const res = await apiPost('session_sync', { action: 'add', a, b, note, enabled: true });
+        const res = await apiPost('session_sync', payload);
         if (res.success) {
-          toast('同步对已添加', 'ok');
+          toast(_editingSyncPairIdx >= 0 ? '同步规则已更新' : '同步规则已添加', 'ok');
           _syncPairs = res.pairs || [];
+          resetSyncForm();
           renderSyncPairs();
         } else {
-          toast('添加失败: ' + (res.error || ''), 'err');
+          toast('保存失败: ' + (res.error || ''), 'err');
         }
       } catch (err) {
         toast('请求失败: ' + err.message, 'err');
@@ -1928,6 +2345,7 @@ async function initMigrateTabLogic() {
     };
   }
 
+  _editingSyncPairIdx = -1;
   loadMigrateSessions();
   loadSyncPairs();
 }
@@ -2011,27 +2429,49 @@ function renderSyncPairs() {
   if (!wrap) return;
 
   if (!_syncPairs.length) {
-    wrap.innerHTML = '<div style="color:var(--text-dim);font-size:0.8rem">暂无同步对</div>';
+    wrap.innerHTML = '<div style="color:var(--text-dim);font-size:0.8rem">暂无同步规则</div>';
     return;
   }
 
+  const modeLabels = { exact: '精确', wildcard: '通配符', regex: '正则' };
+  const dirLabels = { both: 'A ⇄ B', a_to_b: 'A → B', b_to_a: 'A ← B' };
+  const scopeLabels = {
+    all: '全部成员',
+    existing_only: '仅同步目标已有',
+    existing_or_insert: '已有 + 首次插入拉取',
+  };
+
   let html = '';
   _syncPairs.forEach((p, idx) => {
+    const mode = p.match_mode || 'exact';
+    const dir = p.direction || 'both';
+    const scope = p.sync_scope || 'all';
+    const uids = Array.isArray(p.uid_filter) ? p.uid_filter : [];
+    const arrowText = dirLabels[dir] || 'A ⇄ B';
+    const allowA2B = dir === 'both' || dir === 'a_to_b';
+    const allowB2A = dir === 'both' || dir === 'b_to_a';
+
     html += `
       <div class="sync-card-item">
-        <div style="display:flex;align-items:center;justify-content:space-between">
-          <div style="font-weight:600;font-size:0.85rem">
-            ${escapeHtml(p.note || `同步对 #${idx + 1}`)}
-            <span class="favour-badge ${p.enabled !== false ? 'positive' : 'negative'}" style="margin-left:8px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="font-weight:600;font-size:0.85rem;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span>${escapeHtml(p.note || `同步规则 #${idx + 1}`)}</span>
+            <span class="favour-badge ${p.enabled !== false ? 'positive' : 'negative'}">
               ${p.enabled !== false ? '已启用' : '已禁用'}
             </span>
+            <span class="tag-platform">${modeLabels[mode] || mode}</span>
+            <span class="tag-platform">${scopeLabels[scope] || scope}</span>
+            ${uids.length ? `<span class="tag-unique-pill">UID: ${escapeHtml(uids.join(', '))}</span>` : ''}
           </div>
-          <button class="btn-ghost-danger" data-act="del-sync-pair" data-idx="${idx}" title="删除同步对">&times;</button>
+          <div style="display:flex;align-items:center;gap:4px">
+            <button class="btn-outline" style="padding:3px 9px;font-size:0.75rem" data-act="edit-sync-pair" data-idx="${idx}">编辑</button>
+            <button class="btn-ghost-danger" data-act="del-sync-pair" data-idx="${idx}" title="删除同步规则">&times;</button>
+          </div>
         </div>
 
         <div class="sync-pair-visual">
           <span class="sync-umo-tag">${escapeHtml(p.a)}</span>
-          <svg class="sync-arrow-icon" style="width:16px;height:16px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/></svg>
+          <span class="sync-dir-pill">${arrowText}</span>
           <span class="sync-umo-tag">${escapeHtml(p.b)}</span>
         </div>
 
@@ -2039,9 +2479,9 @@ function renderSyncPairs() {
           <button class="btn-outline" data-act="toggle-sync-pair" data-idx="${idx}">
             ${p.enabled !== false ? '禁用' : '启用'}
           </button>
-          <button class="btn-outline" data-act="manual-sync" data-idx="${idx}" data-dir="a_to_b">立即 A &rarr; B</button>
-          <button class="btn-outline" data-act="manual-sync" data-idx="${idx}" data-dir="b_to_a">立即 B &rarr; A</button>
-          <button class="btn-primary" style="padding:6px 12px;font-size:0.8rem" data-act="manual-sync" data-idx="${idx}" data-dir="both">双向同步</button>
+          ${allowA2B ? `<button class="btn-outline" data-act="manual-sync" data-idx="${idx}" data-dir="a_to_b">立即 A &rarr; B</button>` : ''}
+          ${allowB2A ? `<button class="btn-outline" data-act="manual-sync" data-idx="${idx}" data-dir="b_to_a">立即 B &rarr; A</button>` : ''}
+          ${dir === 'both' ? `<button class="btn-primary" style="padding:6px 12px;font-size:0.8rem" data-act="manual-sync" data-idx="${idx}" data-dir="both">双向同步</button>` : ''}
         </div>
       </div>
     `;
@@ -2049,12 +2489,21 @@ function renderSyncPairs() {
 
   wrap.innerHTML = html;
 
+  wrap.querySelectorAll('[data-act="edit-sync-pair"]').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = +btn.dataset.idx;
+      if (typeof window._fillSyncPairFormForEdit === 'function') {
+        window._fillSyncPairFormForEdit(idx);
+      }
+    };
+  });
+
   wrap.querySelectorAll('[data-act="del-sync-pair"]').forEach((btn) => {
     btn.onclick = async () => {
       const idx = +btn.dataset.idx;
       const confirmed = await showConfirmModal({
-        title: '删除同步对',
-        desc: '确定要删除此同步对吗？',
+        title: '删除同步规则',
+        desc: '确定要删除此同步规则吗？',
         iconColor: 'rose'
       });
       if (!confirmed) return;
@@ -2063,7 +2512,7 @@ function renderSyncPairs() {
         const res = await apiPost('session_sync', { action: 'remove', index: idx });
         _syncPairs = res.pairs || [];
         renderSyncPairs();
-        toast('同步对已删除', 'ok');
+        toast('同步规则已删除', 'ok');
       } catch (err) {
         toast('删除失败: ' + err.message, 'err');
       }
@@ -2094,15 +2543,16 @@ function renderSyncPairs() {
         toast('正在执行同步...', 'ok');
         const res = await apiPost('session_sync', {
           action: 'sync_now',
-          a: pair.a,
-          b: pair.b,
+          index: idx,
           direction: dir
         });
         if (res.success) {
-          toast('同步已成功执行', 'ok');
+          const summary = (res.results || []).map((r) => r.message).filter(Boolean).join('；');
+          toast(summary || '同步已成功执行', 'ok', 4000);
           loadMigrateSessions();
         } else {
-          toast('同步部分或全部失败', 'warn');
+          const errMsg = (res.results || []).map((r) => r.message).filter(Boolean).join('；') || res.error || '同步部分或全部失败';
+          toast(errMsg, 'warn', 4500);
         }
       } catch (err) {
         toast('同步请求失败: ' + err.message, 'err');
@@ -2382,6 +2832,24 @@ function bindCustomSelects() {
           _dataSortMode = newVal;
           renderDataRecords();
         }
+
+        // 按人格独立配置：切换编辑作用域（全局 / 指定人格）
+        if (container.id === 'persona-scope-select') {
+          collectFormData();
+          _selectedPersonaScope = newVal || '';
+          renderTab(currentTabName());
+        }
+
+        // 按人格独立配置：当前人格的判定模式联动
+        if (container.id === 'persona-favour-mode-select') {
+          collectFormData();
+          const prof = getPersonaProfile(_selectedPersonaScope, true);
+          if (prof) {
+            prof.favour_mode = newVal || 'galgame';
+          }
+          renderTab('basic');
+          syncDirtyState();
+        }
       };
     });
   });
@@ -2468,14 +2936,73 @@ function bindTabEvents(tabKey) {
     };
   });
 
+  // 按人格独立配置：总开关 & 当前 Tab 独立开关
+  const poToggle = document.getElementById('persona-overrides-enabled-toggle');
+  if (poToggle) {
+    poToggle.onchange = () => {
+      collectFormData();
+      const po = ensurePersonaOverridesRoot();
+      po.enabled = poToggle.checked;
+      renderTab(tabKey);
+      syncDirtyState();
+    };
+  }
+  const pTabToggle = document.getElementById('persona-tab-override-toggle');
+  if (pTabToggle) {
+    pTabToggle.onchange = () => {
+      collectFormData();
+      const flag = pTabToggle.dataset.flag;
+      const prof = getPersonaProfile(_selectedPersonaScope, true);
+      if (prof && flag) {
+        prof[flag] = pTabToggle.checked;
+        if (flag === 'use_custom_levels' && pTabToggle.checked && (!Array.isArray(prof.favour_levels) || prof.favour_levels.length < 3)) {
+          prof.favour_levels = deepClone(getVal('favour_levels', []));
+        }
+      }
+      renderTab(tabKey);
+      syncDirtyState();
+    };
+  }
+
   // 动态操作按钮事件
   document.querySelectorAll('[data-act]').forEach((btn) => {
-    btn.onclick = () => {
+    btn.onclick = async () => {
       const act = btn.dataset.act;
       collectFormData();
 
-      if (act === 'add-level-row') {
-        const levels = getVal('favour_levels', []);
+      if (act === 'refresh-personas') {
+        toast('正在刷新人格列表...', 'ok');
+        await loadPersonasList(true);
+        toast(`已加载 ${_personasList.length} 个 AstrBot 人格`, 'ok');
+      } else if (act === 'copy-global-to-persona') {
+        const prof = getPersonaProfile(_selectedPersonaScope, true);
+        if (prof) {
+          if (tabKey === 'levels') {
+            prof.favour_levels = deepClone(getVal('favour_levels', []));
+            toast(`已将全局好感分级复制到人格「${_selectedPersonaScope}」`, 'ok');
+          } else {
+            prof.favour_mode = getVal('favour_mode', 'galgame');
+            prof.favour_mode_custom_prompt = getVal('favour_mode_custom_prompt', '');
+            toast(`已将全局判定规则复制到人格「${_selectedPersonaScope}」`, 'ok');
+          }
+          renderTab(tabKey);
+          syncDirtyState();
+        }
+      } else if (act === 'clear-persona-profile') {
+        if (!_selectedPersonaScope) return;
+        const confirmed = await showConfirmModal({
+          title: '重置人格独立配置',
+          desc: `确定清空人格「${_selectedPersonaScope}」的独立判定规则与好感分级，恢复使用全局默认吗？`,
+          iconColor: 'amber'
+        });
+        if (!confirmed) return;
+        const po = ensurePersonaOverridesRoot();
+        delete po.profiles[_selectedPersonaScope];
+        renderTab(tabKey);
+        syncDirtyState();
+        toast(`已重置人格「${_selectedPersonaScope}」为全局默认`, 'ok');
+      } else if (act === 'add-level-row') {
+        const levels = getActiveLevelsArray();
         const last = levels[levels.length - 1] || { max: -101 };
         levels.push({
           min: last.max + 1,
@@ -2483,12 +3010,14 @@ function bindTabEvents(tabKey) {
           name: '等级 ' + (levels.length + 1),
           desc: ''
         });
+        setActiveLevelsArray(levels);
         renderTab('levels');
         syncDirtyState();
       } else if (act === 'del-level-row') {
         const idx = +btn.dataset.idx;
-        const levels = getVal('favour_levels', []);
+        const levels = getActiveLevelsArray();
         levels.splice(idx, 1);
+        setActiveLevelsArray(levels);
         renderTab('levels');
         syncDirtyState();
       } else if (act === 'add-adv-row') {
@@ -2582,19 +3111,38 @@ function collectFormData() {
   }
 
   const tab = currentTabName();
-  if (tab === 'levels') {
-    const levels = [];
-    for (let i = 0; ; i++) {
-      const minInp = document.getElementById('lv-min-' + i);
-      if (!minInp) break;
-      levels.push({
-        min: parseInt(minInp.value) || 0,
-        max: parseInt(document.getElementById('lv-max-' + i)?.value) || 0,
-        name: document.getElementById('lv-name-' + i)?.value || '',
-        desc: document.getElementById('lv-desc-' + i)?.value || '',
-      });
+  if (tab === 'basic') {
+    const po = ensurePersonaOverridesRoot();
+    if (po.enabled && _selectedPersonaScope) {
+      const prof = getPersonaProfile(_selectedPersonaScope, false);
+      if (prof && prof.use_custom_mode) {
+        const modeHidden = document.getElementById('persona-favour-mode-select')?.querySelector('input[type="hidden"]');
+        if (modeHidden && modeHidden.value) {
+          prof.favour_mode = modeHidden.value;
+        }
+        const promptInp = document.getElementById('persona-custom-prompt');
+        if (promptInp) {
+          prof.favour_mode_custom_prompt = promptInp.value;
+        }
+      }
     }
-    setVal('favour_levels', levels);
+  } else if (tab === 'levels') {
+    const firstMin = document.getElementById('lv-min-0');
+    // 仅当编辑表单存在时才回写，避免“未开启该人格独立分级（只读预览）”时把全局 levels 清空
+    if (firstMin) {
+      const levels = [];
+      for (let i = 0; ; i++) {
+        const minInp = document.getElementById('lv-min-' + i);
+        if (!minInp) break;
+        levels.push({
+          min: parseInt(minInp.value) || 0,
+          max: parseInt(document.getElementById('lv-max-' + i)?.value) || 0,
+          name: document.getElementById('lv-name-' + i)?.value || '',
+          desc: document.getElementById('lv-desc-' + i)?.value || '',
+        });
+      }
+      setActiveLevelsArray(levels);
+    }
   } else if (tab === 'decay' && getVal('favour_decay.mode') === 'advanced') {
     const advs = [];
     for (let i = 0; ; i++) {
@@ -2632,23 +3180,33 @@ async function saveConfig() {
     setStatus('正在保存...', 'loading');
     collectFormData();
 
-    // 校验分级规则
-    const levels = getVal('favour_levels', []);
-    if (levels.length < 3) {
-      throw new Error('好感度分级至少需要配置 3 个级别');
-    }
-
-    const sorted = [...levels].sort((a, b) => a.min - b.min);
-    for (let i = 0; i < sorted.length - 1; i++) {
-      if (sorted[i].max >= sorted[i + 1].min) {
-        throw new Error(`分级区间重叠："${sorted[i].name}" (${sorted[i].min}~${sorted[i].max}) 与 "${sorted[i + 1].name}" (${sorted[i + 1].min}~${sorted[i + 1].max})`);
+    // 校验分级规则（全局 + 所有启用独立分级的人格）
+    const validateLevels = (levels, scopeLabel) => {
+      if (!Array.isArray(levels) || levels.length < 3) {
+        throw new Error(`${scopeLabel}好感度分级至少需要配置 3 个级别`);
       }
-    }
-
-    for (let i = 0; i < sorted.length; i++) {
-      if (i >= 7 && (!sorted[i].desc || !sorted[i].desc.trim())) {
-        throw new Error(`第 ${i + 1} 个分级 "${sorted[i].name}" 的人设描述为必填项`);
+      const sorted = [...levels].sort((a, b) => a.min - b.min);
+      for (let i = 0; i < sorted.length - 1; i++) {
+        if (sorted[i].max >= sorted[i + 1].min) {
+          throw new Error(`${scopeLabel}分级区间重叠："${sorted[i].name}" (${sorted[i].min}~${sorted[i].max}) 与 "${sorted[i + 1].name}" (${sorted[i + 1].min}~${sorted[i + 1].max})`);
+        }
       }
+      for (let i = 0; i < sorted.length; i++) {
+        if (i >= 7 && (!sorted[i].desc || !sorted[i].desc.trim())) {
+          throw new Error(`${scopeLabel}第 ${i + 1} 个分级 "${sorted[i].name}" 的人设描述为必填项`);
+        }
+      }
+    };
+
+    validateLevels(getVal('favour_levels', []), '全局');
+
+    const po = ensurePersonaOverridesRoot();
+    if (po && po.profiles && typeof po.profiles === 'object') {
+      Object.entries(po.profiles).forEach(([pid, prof]) => {
+        if (prof && prof.use_custom_levels) {
+          validateLevels(prof.favour_levels || [], `人格「${pid}」`);
+        }
+      });
     }
 
     // 校验动态提示词注入模板的占位符完整性
